@@ -4452,4 +4452,168 @@ test("Phase 4 through 10 staging verification on seeded dataset", async (t) => {
     assert.ok(created.data.license.license_key);
     assert.equal(created.data.license.status, "DRAFT");
   });
+
+  await t.test("31. 7-day provisional activation, silent timeout auto-approve, risk auto-suspend, and delegated review", async () => {
+    const d1 = createD1Mock();
+    const { runLicenseGovernanceSweep } = await import("../functions/api/[[path]].js");
+    const customerToken = "gov-customer-token";
+    const adminToken = "gov-admin-token";
+    const staffToken = "gov-staff-token";
+    const partnerToken = "gov-partner-token";
+
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'customer', 101, 101, datetime('now', '+1 day'))").bind(customerToken).run();
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'user', 201, 201, datetime('now', '+1 day'))").bind(adminToken).run();
+
+    // Create a staff user & partner_admin user to verify delegated review permissions
+    d1.raw.prepare("INSERT INTO users (id, email, password_hash, name, role, status) VALUES (202, 'reviewer.staff@smritisys.com', 'pbkdf2$1$aa$bb', 'Reviewer Staff', 'staff', 'active')").run();
+    d1.raw.prepare("INSERT INTO people (id, email, name, source_type, source_id, status) VALUES (202, 'reviewer.staff@smritisys.com', 'Reviewer Staff', 'user', 202, 'active')").run();
+    d1.raw.prepare("INSERT INTO organization_members (organization_id, account_type, account_id, member_role, status) VALUES (201, 'user', 202, 'staff', 'active')").run();
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'user', 202, 201, datetime('now', '+1 day'))").bind(staffToken).run();
+
+    d1.raw.prepare("INSERT INTO organizations (id, name, legal_name, status) VALUES (301, 'Partner Org', 'Partner Org Pvt Ltd', 'active')").run();
+    d1.raw.prepare("INSERT INTO relationships (organization_id, relationship_type, status) VALUES (301, 'reseller', 'active')").run();
+    d1.raw.prepare("INSERT INTO customers (id, email, password_hash, name, phone, company, status) VALUES (301, 'partner.admin@example.com', 'pbkdf2$1$aa$bb', 'Partner Admin', '+91 9000011111', 'Partner Org', 'active')").run();
+    d1.raw.prepare("INSERT INTO people (id, email, name, source_type, source_id, status) VALUES (301, 'partner.admin@example.com', 'Partner Admin', 'customer', 301, 'active')").run();
+    d1.raw.prepare("INSERT INTO organization_members (organization_id, account_type, account_id, member_role, status) VALUES (301, 'customer', 301, 'partner_admin', 'active')").run();
+    d1.raw.prepare("INSERT INTO partner_memberships (partner_organization_id, account_type, account_id, partner_role, status) VALUES (301, 'customer', 301, 'partner_admin', 'active')").run();
+    d1.raw.prepare("INSERT INTO partner_customer_links (partner_organization_id, customer_organization_id, status) VALUES (301, 101, 'active')").run();
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'customer', 301, 301, datetime('now', '+1 day'))").bind(partnerToken).run();
+
+    // 1) Minimum 7-day active validity floor on same-day expiry creation
+    const today = new Date().toISOString().slice(0, 10);
+    const sameDayRes = await callApi(d1, "licenses", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        organization_id: 101,
+        product_id: 1,
+        edition_id: 1,
+        status: "ACTIVE",
+        start_date: today,
+        expiry_date: today,
+        entitlements: [{ key: "company.binding", value_type: "text", value: "COMP-7D-01" }],
+      },
+    });
+    assert.equal(sameDayRes.status, 201);
+    assert.ok(sameDayRes.data.license.validity.days_remaining >= 7);
+
+    // 2) Cooldown reactivation with allow_provisional=true activates immediately for 7 days
+    d1.raw.prepare("UPDATE licenses SET seats = 1, last_self_service_transfer_at = datetime('now') WHERE id = 101").run();
+    const { refreshPublicKey: provKey, privateKey: provPrivKey, bindings: provBindings } = await createLicenseSignerBindings("gov-provisional-key");
+    const provHw = "PRATHAM-7777-8888-9999-0001";
+    const provActId = "a1111111-1111-4111-8111-111111111111";
+    const provReq = await callApi(d1, "license/reactivations", {
+      method: "POST",
+      token: customerToken,
+      body: {
+        license_id: 101,
+        installation_id: provHw,
+        activation_identifier: provActId,
+        refresh_public_key: provKey,
+        allow_provisional: true,
+      },
+    });
+    assert.equal(provReq.status, 201);
+    assert.equal(provReq.data.status, "approved");
+    assert.equal(provReq.data.auto_approval_mode, "provisional_7d");
+
+    const provActivate = await callApi(d1, "license/activate", {
+      method: "POST",
+      token: customerToken,
+      body: { reactivation_request_id: provReq.data.request_id },
+      bindings: provBindings,
+    });
+    assert.equal(provActivate.status, 201);
+    const provRow = d1.raw.prepare(
+      "SELECT id, review_status, provisional_expires_at FROM license_activations WHERE license_id = 101 AND activation_identifier = ?"
+    ).get(provActId);
+    assert.equal(provRow.review_status, "provisional");
+    assert.ok(provRow.provisional_expires_at);
+
+    // 3) Day-7 silent timeout auto-approve: if no admin/partner acted & clean risk, sweep auto-clears!
+    d1.raw.prepare("UPDATE license_activations SET provisional_expires_at = datetime('now', '-1 hour') WHERE id = ?").run(provRow.id);
+    const sweepRes = await runLicenseGovernanceSweep({ DB: d1 });
+    assert.ok(sweepRes.auto_approved_count >= 1);
+    assert.equal(d1.raw.prepare("SELECT review_status FROM license_activations WHERE id = ?").get(provRow.id).review_status, "cleared");
+
+    // 4) Dual concurrent seat abuse triggers auto-suspend with reason, then customer resolves conflict OR partner/staff reviews
+    d1.raw.prepare(
+      `UPDATE license_activations SET review_status = 'provisional', provisional_expires_at = datetime('now', '+7 days') WHERE id = ?`
+    ).run(provRow.id);
+    const conflictingRevoked = d1.raw.prepare(
+      `SELECT id, installation_id, activation_identifier FROM license_activations
+       WHERE license_id = 101 AND status = 'revoked' ORDER BY id DESC LIMIT 1`
+    ).get();
+    const conflictingHw = "PRATHAM-1111-2222-3333-4444";
+    const conflictingActUuid = "c3333333-3333-4333-8333-333333333333";
+    const { publicKeyBytes: oldPubBytes, privateKey: oldPrivKey } = await (async () => {
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      return { publicKeyBytes: new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)), privateKey: pair.privateKey };
+    })();
+    d1.raw.prepare(
+      `UPDATE license_activations
+       SET installation_id = ?, activation_identifier = ?, refresh_public_key = ?
+       WHERE id = ?`
+    ).run(conflictingHw, conflictingActUuid, Buffer.from(oldPubBytes).toString("base64url"), conflictingRevoked.id);
+    conflictingRevoked.installation_id = conflictingHw;
+    conflictingRevoked.activation_identifier = conflictingActUuid;
+
+    const licenseMeta = d1.raw.prepare(
+      `SELECT p.slug AS product_code,
+              (SELECT e.value_text FROM license_entitlements e WHERE e.license_id = 101 AND e.entitlement_key = 'company.binding') AS company_binding
+       FROM licenses l JOIN products p ON p.id = l.product_id WHERE l.id = 101`
+    ).get();
+    const ts = Date.now();
+    const nonce = "b2222222-2222-4222-8222-222222222222";
+    const refreshMsg = new TextEncoder().encode([
+      licenseMeta.product_code, licenseMeta.company_binding, conflictingRevoked.installation_id, conflictingRevoked.activation_identifier, ts, nonce,
+    ].join("\n"));
+    const sig = Buffer.from(await crypto.subtle.sign({ name: "Ed25519" }, oldPrivKey, refreshMsg)).toString("base64url");
+    const conflictRefresh = await callApi(d1, "license/refresh", {
+      method: "POST",
+      body: {
+        product_code: licenseMeta.product_code,
+        company_binding: licenseMeta.company_binding,
+        installation_id: conflictingRevoked.installation_id,
+        activation_identifier: conflictingRevoked.activation_identifier,
+        timestamp: ts,
+        nonce,
+        signature: sig,
+      },
+      bindings: provBindings,
+    });
+    assert.equal(conflictRefresh.status, 200);
+    const afterConflict = d1.raw.prepare("SELECT status, suspension_reason_code, risk_score FROM licenses WHERE id = 101").get();
+    assert.equal(afterConflict.status, "SUSPENDED");
+    assert.equal(afterConflict.suspension_reason_code, "DUAL_CONCURRENT_SEAT_ABUSE");
+
+    // Assigned partner can see the linked organization's governance queue
+    const partnerQueue = await callApi(d1, "partner/license-reviews", { token: partnerToken });
+    assert.equal(partnerQueue.status, 200);
+    assert.ok(partnerQueue.data.items.some((i) => i.license_id === 101));
+
+    // Staff can access admin/license-governance queue, but critical risk_score >= 70 requires admin/super_admin
+    const staffQueue = await callApi(d1, "admin/license-governance", { token: staffToken });
+    assert.equal(staffQueue.status, 200);
+    const staffUnsuspendCritical = await callApi(d1, "admin/license-governance", {
+      method: "POST",
+      token: staffToken,
+      body: { license_id: 101, action: "unsuspend", reason: "Attempting override by staff member" },
+    });
+    assert.equal(staffUnsuspendCritical.status, 403);
+
+    // Verified customer owner can self-resolve dual-seat abuse by surrendering conflicting installation
+    const resolved = await callApi(d1, "license/resolve-conflict", {
+      method: "POST",
+      token: customerToken,
+      body: {
+        license_id: 101,
+        surrender_activation_id: conflictingRevoked.id,
+        reason: "Decommissioned old office PC cleanly",
+      },
+    });
+    assert.equal(resolved.status, 200);
+    assert.equal(resolved.data.status, "ACTIVE");
+    assert.equal(d1.raw.prepare("SELECT status, suspension_reason_code FROM licenses WHERE id = 101").get().status, "ACTIVE");
+  });
 });
