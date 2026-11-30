@@ -347,6 +347,11 @@ const AUTO_REPLACE_LIMIT_365D = 2;
 const AUTO_EMERGENCY_REPLACE_REASON_PREFIX = "Auto-approved: emergency device replacement";
 const AUTO_SAME_HARDWARE_REASON = "Auto-approved: same installation_id hardware reinstall";
 const AUTO_SELF_DEACTIVATION_REASON = "Auto-approved: self-service device deactivation";
+const AUTO_AVAILABLE_SEAT_REASON = "Auto-approved: available license seat";
+const AUTO_INITIAL_SERIAL_REASON = "Auto-approved [RULE_INITIAL_SERIAL_CLAIM]";
+const AUTO_RECLAIM_SERIAL_REASON = "Auto-approved [RULE_IDEMPOTENT_SERIAL_RECLAIM]";
+const AUTO_REGISTERED_EMAIL_OTP_REASON = "Auto-approved [RULE_REGISTERED_EMAIL_OTP]";
+const AUTO_LEGACY_KEY_REASON = "Auto-approved [RULE_LEGACY_KEY_CLAIM]";
 
 async function sendLicenseReactivationNotice(env, email, request, status) {
   const serialSuffix = request.serial_number ? String(request.serial_number).slice(-4) : "unknown";
@@ -1220,7 +1225,7 @@ async function claimLicenseCode(env, { serialNumber, activationKey, productCode,
         code.activation_identifier !== activationIdentifier) {
       return { error: "This activation code has already been claimed by another installation", status: 409 };
     }
-    return { license_id: code.license_id };
+    return { license_id: code.license_id, reclaimed: true };
   }
   if (code.status !== "available") {
     return { error: "This activation code is not available", status: 409 };
@@ -1477,7 +1482,7 @@ async function claimLicenseCode(env, { serialNumber, activationKey, productCode,
   if (claimChanges !== 1 || finalizeChanges !== 1 || !licenseId?.license_id) {
     return { error: "This activation code was claimed by another request; retry with the same installation", status: 409 };
   }
-  return { license_id: licenseId.license_id };
+  return { license_id: licenseId.license_id, reclaimed: false };
 }
 
 async function getCustomerActivationHistory(env, licenses) {
@@ -1697,7 +1702,7 @@ async function requestLicenseReactivation(request, env, origin) {
   }
 
   const existingRequest = await env.DB.prepare(
-    `SELECT request_id, installation_id, refresh_public_key, status, expires_at,
+    `SELECT request_id, installation_id, refresh_public_key, status, decision_reason, expires_at,
             expires_at > datetime('now') AS is_live
      FROM license_reactivation_requests
      WHERE license_id = ? AND customer_id = ? AND activation_identifier = ?
@@ -1721,6 +1726,7 @@ async function requestLicenseReactivation(request, env, origin) {
         id: existingRequest.request_id,
         request_id: existingRequest.request_id,
         status: existingRequest.status,
+        ...(existingRequest.decision_reason ? { decision_reason: existingRequest.decision_reason } : {}),
         expires_at: existingRequest.expires_at,
       }, 200, origin, { "Cache-Control": "no-store" });
     }
@@ -1766,8 +1772,10 @@ async function requestLicenseReactivation(request, env, origin) {
     autoReplacedActivation = sameHardwareActivation;
     autoDecisionReason = AUTO_SAME_HARDWARE_REASON;
   } else if (Number(activeCount?.count || 0) < Number(license.seats || 1) && !transferCooldown) {
+    const nextSeat = Number(activeCount?.count || 0) + 1;
     status = "approved";
     autoApprovalMode = "available_seat";
+    autoDecisionReason = `${AUTO_AVAILABLE_SEAT_REASON} (seat ${nextSeat}/${Number(license.seats || 1)} on ${installationId})`;
   } else if (
     Number(activeCount?.count || 0) < Number(license.seats || 1) &&
     transferCooldown &&
@@ -1930,13 +1938,14 @@ async function requestLicenseReactivation(request, env, origin) {
       `INSERT OR IGNORE INTO license_reactivation_requests
          (request_id, license_id, customer_id, organization_id, requester_person_id,
           product_code, company_binding, installation_id, activation_identifier,
-         refresh_public_key, status, surrender_confirmed, surrender_reason,
-         surrendered_activation_id, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+1 day'))`
+         refresh_public_key, status, decision_reason, reviewed_at,
+         surrender_confirmed, surrender_reason, surrendered_activation_id, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'approved' THEN datetime('now') ELSE NULL END, ?, ?, ?, datetime('now', '+1 day'))`
     ).bind(
       requestId, license.id, session.account_id, license.organization_id, session.person_id,
       license.product_code, license.company_binding, installationId, activationIdentifier,
-      refreshPublicKey, status, surrenderConfirmed ? 1 : 0, surrenderReason, surrenderedActivationId,
+      refreshPublicKey, status, autoDecisionReason, status,
+      surrenderConfirmed ? 1 : 0, surrenderReason, surrenderedActivationId,
     ).run();
     if (Number(inserted?.meta?.changes || 0) !== 1) {
       return json({ ok: false, error: "The reactivation request could not be created" }, 409, origin);
@@ -1957,6 +1966,7 @@ async function requestLicenseReactivation(request, env, origin) {
       surrendered_activation_id: surrenderedActivationId,
       replaced_activation_id: autoReplacedActivation?.id || null,
       auto_approval_mode: autoApprovalMode,
+      decision_reason: autoDecisionReason,
     },
   );
   if (license.organization_id) {
@@ -1969,6 +1979,7 @@ async function requestLicenseReactivation(request, env, origin) {
         installation_id: installationId,
         surrendered_activation_id: surrenderedActivationId,
         replaced_activation_id: autoReplacedActivation?.id || null,
+        decision_reason: autoDecisionReason,
       },
     );
     if (autoReplacedActivation) {
@@ -1979,10 +1990,11 @@ async function requestLicenseReactivation(request, env, origin) {
           activation_id: autoReplacedActivation.id,
           installation_id: autoReplacedActivation.installation_id,
           source: `auto_${autoApprovalMode}`,
+          decision_reason: autoDecisionReason,
         },
       );
     }
-    if (autoApprovalMode && autoApprovalMode !== "available_seat") {
+    if (autoApprovalMode) {
       await recordLicenseEvent(
         env, license, session, "LICENSE_REACTIVATION_AUTO_APPROVED",
         license.status, license.status,
@@ -1990,11 +2002,12 @@ async function requestLicenseReactivation(request, env, origin) {
           request_id: requestId,
           mode: autoApprovalMode,
           replaced_activation_id: autoReplacedActivation?.id || null,
+          decision_reason: autoDecisionReason,
         },
       );
     }
   }
-  if (autoApprovalMode && autoApprovalMode !== "available_seat") {
+  if (autoApprovalMode) {
     await writeAudit(
       env, request, session, "AUTO_LICENSE_REACTIVATION_APPROVED",
       "license_reactivation_request", requestId, null,
@@ -2002,6 +2015,7 @@ async function requestLicenseReactivation(request, env, origin) {
         license_id: license.id,
         mode: autoApprovalMode,
         replaced_activation_id: autoReplacedActivation?.id || null,
+        decision_reason: autoDecisionReason,
       },
     );
   }
@@ -2038,6 +2052,7 @@ async function requestLicenseReactivation(request, env, origin) {
     status,
     auto_approved: status === "approved",
     ...(autoApprovalMode ? { auto_approval_mode: autoApprovalMode } : {}),
+    ...(autoDecisionReason ? { decision_reason: autoDecisionReason } : {}),
     ...(autoReplacedActivation ? { replaced_activation_id: autoReplacedActivation.id } : {}),
     expires_at: savedRequest?.expires_at || null,
     notification_status: notificationStatus,
@@ -2089,6 +2104,7 @@ async function getCustomerLicenseReactivationRequest(request, env, requestId, or
     status,
     expires_at: record.expires_at,
     notification_status: record.notification_status,
+    ...(record.decision_reason ? { decision_reason: record.decision_reason } : {}),
     ...(status === "rejected" ? { message: "The request was not approved. Contact SMRITISYS support." } : {}),
     ...(record.notification_status === "failed"
       ? { notification_warning: "The request was saved, but its email notification could not be delivered." }
@@ -2119,7 +2135,7 @@ async function activateLicense(request, env, origin) {
     reactivationRequest = await env.DB.prepare(
       `SELECT request_id, license_id, customer_id, product_code, company_binding,
               installation_id, activation_identifier, refresh_public_key, status,
-              expires_at, expires_at > datetime('now') AS is_live
+              decision_reason, expires_at, expires_at > datetime('now') AS is_live
        FROM license_reactivation_requests
        WHERE request_id = ? AND customer_id = ?`
     ).bind(reactivationRequestId, reactivationSession.account_id).first();
@@ -2137,7 +2153,12 @@ async function activateLicense(request, env, origin) {
          ORDER BY created_at DESC LIMIT 1`
       ).bind(reactivationRequest.license_id, reactivationRequest.activation_identifier).first();
       if (!artifact) return json({ ok: false, error: "The completed activation artifact is unavailable" }, 409, origin);
-      return json({ ok: true, artifact }, 200, origin, { "Cache-Control": "no-store" });
+      return json({
+        ok: true,
+        artifact,
+        approval_mode: "customer_reactivation",
+        ...(reactivationRequest.decision_reason ? { approval_remark: reactivationRequest.decision_reason } : {}),
+      }, 200, origin, { "Cache-Control": "no-store" });
     }
     if (!["approved"].includes(reactivationRequest.status)) {
       return json({
@@ -2223,6 +2244,7 @@ async function activateLicense(request, env, origin) {
   }
 
   let license;
+  let claimReclaimed = false;
   if (usesActivationCode) {
     const registration = body.registration;
     const claim = await claimLicenseCode(env, {
@@ -2241,6 +2263,7 @@ async function activateLicense(request, env, origin) {
         ...(claim.organization_options ? { organization_options: claim.organization_options } : {}),
       }, claim.status, origin);
     }
+    claimReclaimed = Boolean(claim.reclaimed);
     license = await env.DB.prepare(
       `SELECT l.id, l.customer_id, l.product_id, l.license_key, l.serial_number,
               l.offline_validity_days, l.seats, l.status, l.starts_at, l.expires_at,
@@ -2328,10 +2351,18 @@ async function activateLicense(request, env, origin) {
   if (existing && (existing.installation_id !== installationId || existing.status !== "active")) {
     return json({ ok: false, error: "Activation identifier is already bound or revoked" }, 409, origin);
   }
+  const emailSameHardware = usesEmailVerification && !existing
+    ? await env.DB.prepare(
+        `SELECT id, installation_id, activation_identifier
+         FROM license_activations
+         WHERE license_id = ? AND installation_id = ? AND status = 'active'
+         ORDER BY last_seen_at DESC, id DESC LIMIT 1`
+      ).bind(license.id, installationId).first()
+    : null;
   const activeCount = await env.DB.prepare(
     "SELECT COUNT(*) AS count FROM license_activations WHERE license_id = ? AND status = 'active'"
   ).bind(license.id).first();
-  if (!existing && Number(activeCount?.count || 0) >= Number(license.seats || 1)) {
+  if (!existing && !emailSameHardware && Number(activeCount?.count || 0) >= Number(license.seats || 1)) {
     return json({ ok: false, error: "The license activation limit has been reached" }, 409, origin);
   }
 
@@ -2357,7 +2388,38 @@ async function activateLicense(request, env, origin) {
   );
   if (signed.error) return json({ ok: false, error: signed.error }, signed.status, origin);
 
-  const metadata = JSON.stringify({ source: "signed_license_activation", company_binding: companyBinding });
+  const seatsTotal = Number(license.seats || 1);
+  const currentActiveCount = Number(activeCount?.count || 0);
+  let approvalMode;
+  let approvalRemark;
+  if (usesActivationCode) {
+    const reclaimed = Boolean(claimReclaimed || existing);
+    approvalMode = reclaimed ? "idempotent_serial_reclaim" : "initial_serial_claim";
+    approvalRemark = reclaimed
+      ? `${AUTO_RECLAIM_SERIAL_REASON}: Re-verified serial ${serialNumber} on ${installationId}.`
+      : `${AUTO_INITIAL_SERIAL_REASON}: Initial serial ${serialNumber} claimed for ${companyBinding} on ${installationId}.`;
+  } else if (usesEmailVerification) {
+    approvalMode = emailSameHardware ? "registered_email_same_hardware" : "registered_email_otp";
+    if (emailSameHardware) {
+      approvalRemark = `${AUTO_REGISTERED_EMAIL_OTP_REASON}: Same hardware ${installationId} re-verified via ${activationEmail}.`;
+    } else {
+      const seatNumber = Math.min(currentActiveCount + (existing ? 0 : 1), seatsTotal);
+      approvalRemark = `${AUTO_REGISTERED_EMAIL_OTP_REASON}: Verified email ${activationEmail} activated ${installationId} (seat ${seatNumber}/${seatsTotal}).`;
+    }
+  } else if (usesAccountReactivation) {
+    approvalMode = "customer_reactivation";
+    approvalRemark = reactivationRequest.decision_reason || "Auto-approved: verified customer account reactivation.";
+  } else {
+    approvalMode = "legacy_license_key";
+    approvalRemark = `${AUTO_LEGACY_KEY_REASON}: Activated ${installationId} with issued license key.`;
+  }
+
+  const metadata = JSON.stringify({
+    source: "signed_license_activation",
+    company_binding: companyBinding,
+    approval_mode: approvalMode,
+    approval_remark: approvalRemark,
+  });
   const activationStatements = [];
   if (emailChallenge) {
     activationStatements.push(env.DB.prepare(
@@ -2368,6 +2430,13 @@ async function activateLicense(request, env, origin) {
          AND verified_at IS NOT NULL AND consumed_at IS NULL
          AND expires_at > datetime('now')`
     ).bind(installationId, activationIdentifier, emailChallengeId, activationEmail, productCode, companyBinding));
+  }
+  if (emailSameHardware) {
+    activationStatements.push(env.DB.prepare(
+      `UPDATE license_activations
+       SET status = 'revoked', deactivated_at = datetime('now')
+       WHERE id = ? AND license_id = ? AND installation_id = ? AND status = 'active'`
+    ).bind(emailSameHardware.id, license.id, installationId));
   }
   activationStatements.push(
     env.DB.prepare(
@@ -2388,12 +2457,15 @@ async function activateLicense(request, env, origin) {
     ).bind(
       license.id, installationId, activationIdentifier, refreshPublicKey, metadata,
       emailChallenge ? emailChallengeId : null, emailChallengeId, installationId, activationIdentifier,
-      license.id, activationIdentifier, installationId, license.id, Number(license.seats || 1),
+      license.id, activationIdentifier, installationId, license.id, seatsTotal,
     ),
     env.DB.prepare(
       `UPDATE license_activations SET last_seen_at = datetime('now'), refresh_public_key = ?
        WHERE license_id = ? AND activation_identifier = ? AND installation_id = ? AND status = 'active'`
     ).bind(refreshPublicKey, license.id, activationIdentifier, installationId),
+  );
+  const artifactInsertIndex = activationStatements.length;
+  activationStatements.push(
     env.DB.prepare(
       `INSERT INTO license_artifacts
        (document_id, license_id, installation_id, activation_identifier, key_id, algorithm, payload_base64url, signature_base64url, issued_at)
@@ -2404,6 +2476,7 @@ async function activateLicense(request, env, origin) {
        )`
     ).bind(signed.document_id, license.id, installationId, activationIdentifier, signed.key_id, signed.payload, signed.signature, signed.issued_at, license.id, activationIdentifier, installationId),
   );
+  const requestCompleteIndex = activationStatements.length;
   if (reactivationRequest) {
     activationStatements.push(env.DB.prepare(
       `UPDATE license_reactivation_requests
@@ -2421,23 +2494,44 @@ async function activateLicense(request, env, origin) {
     ));
   }
   const artifactResult = await env.DB.batch(activationStatements);
-  const artifactInsertIndex = emailChallenge ? 3 : 2;
-  const requestCompleteIndex = emailChallenge ? 4 : 3;
   if ((emailChallenge && Number(artifactResult?.[0]?.meta?.changes || 0) !== 1) ||
+      (emailSameHardware && Number(artifactResult?.[1]?.meta?.changes || 0) !== 1) ||
       Number(artifactResult?.[artifactInsertIndex]?.meta?.changes || 0) !== 1 ||
       (reactivationRequest && Number(artifactResult?.[requestCompleteIndex]?.meta?.changes || 0) !== 1)) {
     return json({ ok: false, error: "The license activation limit was reached during registration" }, 409, origin);
   }
 
+  if (emailSameHardware) {
+    await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
+      "ACTIVATION_REVOKED", license.status, license.status,
+      {
+        activation_id: emailSameHardware.id,
+        installation_id: installationId,
+        source: "auto_registered_email_same_hardware",
+        approval_remark: approvalRemark,
+      });
+  }
   if (!existing) {
     await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
       "ACTIVATION_CREATED", license.status, license.status,
-      { installation_id: installationId, activation_identifier: activationIdentifier, artifact_id: signed.document_id });
+      {
+        installation_id: installationId,
+        activation_identifier: activationIdentifier,
+        artifact_id: signed.document_id,
+        approval_mode: approvalMode,
+        approval_remark: approvalRemark,
+      });
   }
   await writeAudit(env, request, reactivationSession || { person_id: null, organization_id: license.organization_id },
     reactivationRequest ? "CUSTOMER_LICENSE_REACTIVATION_COMPLETED" : "LICENSE_ARTIFACT_ISSUED",
     "license_artifact", signed.document_id, null,
-    { license_id: license.id, installation_id: installationId, key_id: signed.key_id });
+    {
+      license_id: license.id,
+      installation_id: installationId,
+      key_id: signed.key_id,
+      approval_mode: approvalMode,
+      approval_remark: approvalRemark,
+    });
 
   let reactivationNotificationWarning = null;
   if (reactivationRequest) {
@@ -2466,6 +2560,8 @@ async function activateLicense(request, env, origin) {
   return json({
     ok: true,
     registered_email: license.registered_email,
+    approval_mode: approvalMode,
+    approval_remark: approvalRemark,
     artifact: {
       document_id: signed.document_id,
       algorithm: "Ed25519",
