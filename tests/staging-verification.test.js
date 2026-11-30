@@ -2528,6 +2528,8 @@ test("pre-generated license codes retain hash and encrypted key, claim once, and
     bindings,
   });
   assert.equal(secondLicense.status, 201);
+  assert.equal(secondLicense.data.approval_mode, "initial_serial_claim");
+  assert.match(secondLicense.data.approval_remark, /^Auto-approved \[RULE_INITIAL_SERIAL_CLAIM\]:/);
   assert.equal(d1.raw.prepare("SELECT COUNT(*) AS count FROM customers WHERE email = ?")
     .get("priya@newacademy.example").count, 1);
   assert.equal(d1.raw.prepare(
@@ -2536,6 +2538,8 @@ test("pre-generated license codes retain hash and encrypted key, claim once, and
 
   const repeated = await callApi(d1, "license/activate", { method: "POST", body: activation, bindings });
   assert.equal(repeated.status, 201);
+  assert.equal(repeated.data.approval_mode, "idempotent_serial_reclaim");
+  assert.match(repeated.data.approval_remark, /^Auto-approved \[RULE_IDEMPOTENT_SERIAL_RECLAIM\]:/);
   assert.equal(d1.raw.prepare("SELECT COUNT(*) AS count FROM license_code_inventory WHERE status = 'claimed'").get().count, 2);
   const otherInstallation = await callApi(d1, "license/activate", {
     method: "POST",
@@ -2673,6 +2677,8 @@ test("pre-generated license codes retain hash and encrypted key, claim once, and
       bindings: emailBindings,
     });
     assert.equal(emailActivation.status, 201);
+    assert.equal(emailActivation.data.approval_mode, "registered_email_otp");
+    assert.match(emailActivation.data.approval_remark, /^Auto-approved \[RULE_REGISTERED_EMAIL_OTP\]:/);
     assert.ok(d1.raw.prepare(
       "SELECT last_self_service_transfer_at FROM licenses WHERE serial_number = ?",
     ).get(code.serial_number).last_self_service_transfer_at);
@@ -3428,6 +3434,11 @@ test("customer reactivation automatically approves an available seat and returns
   assert.equal(request.status, 201);
   assert.equal(request.data.id, request.data.request_id);
   assert.equal(request.data.status, "approved");
+  assert.equal(request.data.auto_approval_mode, "available_seat");
+  assert.match(request.data.decision_reason, /^Auto-approved: available license seat/);
+  assert.match(d1.raw.prepare(
+    "SELECT decision_reason FROM license_reactivation_requests WHERE request_id = ?"
+  ).get(request.data.request_id).decision_reason, /^Auto-approved: available license seat/);
 
   const duplicate = await callApi(d1, "license/reactivations", {
     method: "POST",
@@ -3460,6 +3471,8 @@ test("customer reactivation automatically approves an available seat and returns
   });
   assert.equal(activation.status, 201);
   assert.ok(activation.data.artifact.signature);
+  assert.equal(activation.data.approval_mode, "customer_reactivation");
+  assert.match(activation.data.approval_remark, /^Auto-approved: available license seat/);
   assert.equal(d1.raw.prepare(
     "SELECT status FROM license_reactivation_requests WHERE request_id = ?"
   ).get(request.data.request_id).status, "completed");
