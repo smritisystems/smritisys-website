@@ -344,6 +344,9 @@ async function sendLicenseVerificationEmail(env, email, code, purpose) {
 }
 
 const AUTO_REPLACE_LIMIT_365D = 2;
+const PROVISIONAL_REVIEW_DAYS = 7;
+const AUTO_SURRENDER_INACTIVE_HOURS = 72;
+const HARDWARE_CHURN_LIMIT_7D = 4;
 const AUTO_EMERGENCY_REPLACE_REASON_PREFIX = "Auto-approved: emergency device replacement";
 const AUTO_SAME_HARDWARE_REASON = "Auto-approved: same installation_id hardware reinstall";
 const AUTO_SELF_DEACTIVATION_REASON = "Auto-approved: self-service device deactivation";
@@ -352,6 +355,21 @@ const AUTO_INITIAL_SERIAL_REASON = "Auto-approved [RULE_INITIAL_SERIAL_CLAIM]";
 const AUTO_RECLAIM_SERIAL_REASON = "Auto-approved [RULE_IDEMPOTENT_SERIAL_RECLAIM]";
 const AUTO_REGISTERED_EMAIL_OTP_REASON = "Auto-approved [RULE_REGISTERED_EMAIL_OTP]";
 const AUTO_LEGACY_KEY_REASON = "Auto-approved [RULE_LEGACY_KEY_CLAIM]";
+const AUTO_PROVISIONAL_7D_REASON = "Auto-approved [PROVISIONAL_7D]: Immediate 7-day provisional activation granted pending silent review.";
+const AUTO_TIMEOUT_7D_REASON = "Auto-approved [AUTO_APPROVED_SILENT_TIMEOUT_7D]: Cleared automatically after 7-day provisional window with no objection.";
+
+function enforceMinimumActiveWindow(startsAt, expiresAt, minDays = PROVISIONAL_REVIEW_DAYS) {
+  if (!expiresAt) return expiresAt;
+  const today = new Date().toISOString().slice(0, 10);
+  if (expiresAt < today) return expiresAt;
+  const startBase = startsAt && /^\d{4}-\d{2}-\d{2}$/.test(startsAt) ? startsAt : today;
+  const startMs = Date.parse(`${startBase}T00:00:00Z`);
+  const expMs = Date.parse(`${expiresAt}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(expMs)) return expiresAt;
+  const diffDays = Math.floor((expMs - startMs) / 86400000);
+  if (diffDays >= minDays) return expiresAt;
+  return new Date(startMs + minDays * 86400000).toISOString().slice(0, 10);
+}
 
 async function sendLicenseReactivationNotice(env, email, request, status) {
   const serialSuffix = request.serial_number ? String(request.serial_number).slice(-4) : "unknown";
@@ -1072,7 +1090,7 @@ function licenseModel(entitlements, billingPeriod) {
   return `${deployment}_subscription`;
 }
 
-export function calculateLicenseMode({ status, startsAt, expiresAt, model, graceDays = 7, now = new Date() }) {
+export function calculateLicenseMode({ status, startsAt, expiresAt, provisionalExpiresAt = null, model, graceDays = 7, now = new Date() }) {
   const today = now.toISOString().slice(0, 10);
   if (startsAt && startsAt > today) return "evaluation";
   const perpetual = model === "on_premise_perpetual" || model === "cloud_one_time";
@@ -1081,9 +1099,13 @@ export function calculateLicenseMode({ status, startsAt, expiresAt, model, grace
   }
   if (status === "SUSPENDED" || status === "CANCELLED" || status === "DRAFT") return "evaluation";
 
-  if (!expiresAt || expiresAt >= today) return "active";
+  const provisionalDay = provisionalExpiresAt ? String(provisionalExpiresAt).slice(0, 10) : null;
+  const effectiveExpiresAt = expiresAt && provisionalDay && provisionalDay > expiresAt
+    ? provisionalDay
+    : (expiresAt || provisionalDay);
+  if (!effectiveExpiresAt || effectiveExpiresAt >= today) return "active";
 
-  const expiryDay = Date.parse(`${expiresAt}T00:00:00Z`);
+  const expiryDay = Date.parse(`${effectiveExpiresAt}T00:00:00Z`);
   const todayDay = Date.parse(`${today}T00:00:00Z`);
   const daysPastExpiry = Math.floor((todayDay - expiryDay) / 86400000);
   return daysPastExpiry <= Math.max(0, Number(graceDays) || 0) ? "grace" : "evaluation";
@@ -1140,7 +1162,7 @@ async function signLicensePayload(env, payloadBytes) {
   return { keyId: activeKeyId, payload: payloadBase64url, signature: signed.signature };
 }
 
-async function buildSignedLicenseArtifact(env, license, installationId, activationIdentifier, companyBinding, entitlements, status) {
+async function buildSignedLicenseArtifact(env, license, installationId, activationIdentifier, companyBinding, entitlements, status, activationMeta = null) {
   let editionPolicy = null;
   if (license.edition_id) {
     editionPolicy = await env.DB.prepare(
@@ -1163,6 +1185,15 @@ async function buildSignedLicenseArtifact(env, license, installationId, activati
 
   const issuedAt = new Date().toISOString();
   const documentId = crypto.randomUUID();
+  const reviewStatus = activationMeta?.review_status || license.activation_review_status || "cleared";
+  const provisionalExpiresAt = activationMeta?.provisional_expires_at || license.provisional_expires_at || null;
+  const effectiveStatus = status || license.status;
+  const statusReasonCode = effectiveStatus === "SUSPENDED"
+    ? (license.suspension_reason_code || (activationMeta?.revoked ? "ACTIVATION_REVOKED" : "LICENSE_SUSPENDED"))
+    : (activationMeta?.reason_code || null);
+  const statusReasonMessage = effectiveStatus === "SUSPENDED"
+    ? (license.suspension_reason || activationMeta?.decision_reason || "License or installation activation is suspended.")
+    : (activationMeta?.decision_reason || null);
   const payload = {
     schema_version: 1,
     document_id: documentId,
@@ -1177,9 +1208,14 @@ async function buildSignedLicenseArtifact(env, license, installationId, activati
     installation_id: installationId,
     activation_identifier: activationIdentifier,
     license_model: licenseModel(entitlements, license.billing_period),
-    status: status || license.status,
+    status: effectiveStatus,
     starts_at: license.starts_at,
     expires_at: license.expires_at,
+    provisional: reviewStatus === "provisional",
+    provisional_expires_at: provisionalExpiresAt,
+    review_status: reviewStatus,
+    ...(statusReasonCode ? { status_reason_code: statusReasonCode } : {}),
+    ...(statusReasonMessage ? { status_reason_message: statusReasonMessage } : {}),
     offline_validity_days: Number(license.offline_validity_days || 14),
     subscription_grace_days: Math.min(30, Math.max(0, Number(editionPolicy?.subscription_grace_days ?? 7))),
     rollout_stage: "enforced",
@@ -1401,6 +1437,7 @@ async function claimLicenseCode(env, { serialNumber, activationKey, productCode,
      WHERE id = ${organizationIdExpression}
        AND EXISTS (SELECT 1 FROM license_code_inventory WHERE id = ? AND status = 'claiming')`
   ).bind(institutionName, address, city, state, pincode, taxId, website, ...organizationIdBindings, code.id));
+  const claimedExpiresAt = enforceMinimumActiveWindow(code.starts_at, code.expires_at);
   statements.push(env.DB.prepare(
     `INSERT INTO licenses
      (customer_id, organization_id, product_id, license_key, serial_number, registered_email, seats, starts_at, expires_at, offline_validity_days, status)
@@ -1408,7 +1445,7 @@ async function claimLicenseCode(env, { serialNumber, activationKey, productCode,
      WHERE EXISTS (SELECT 1 FROM license_code_inventory WHERE id = ? AND status = 'claiming')`
   ).bind(
     customerIdBinding, ...organizationIdBindings, code.product_id, generatedLicenseKey, code.serial_number, customerEmail, code.seats,
-    code.starts_at, code.expires_at, code.offline_validity_days, code.id,
+    code.starts_at, claimedExpiresAt, code.offline_validity_days, code.id,
   ));
   statements.push(env.DB.prepare(
     `INSERT INTO license_editions (license_id, edition_id)
@@ -1823,6 +1860,43 @@ async function requestLicenseReactivation(request, env, origin) {
     }
   }
 
+  const allowProvisional = body?.allow_provisional === true;
+  if (status === "pending" && allowProvisional && Number(license.risk_score || 0) < 70) {
+    const churnRow = await env.DB.prepare(
+      `SELECT COUNT(DISTINCT installation_id) AS distinct_hw
+       FROM license_activations
+       WHERE license_id = ?
+         AND installation_id != ?
+         AND activated_at >= datetime('now', '-7 days')`
+    ).bind(license.id, installationId).first();
+    if (Number(churnRow?.distinct_hw || 0) + 1 < Math.max(HARDWARE_CHURN_LIMIT_7D, Number(license.seats || 1) * 2 + 1)) {
+      let provisionalReplacement = null;
+      if (Number(activeCount?.count || 0) >= Number(license.seats || 1)) {
+        provisionalReplacement = requestedReplacementId
+          ? await env.DB.prepare(
+              `SELECT id, installation_id, activation_identifier
+               FROM license_activations
+               WHERE id = ? AND license_id = ? AND status = 'active'`
+            ).bind(requestedReplacementId, license.id).first()
+          : await env.DB.prepare(
+              `SELECT id, installation_id, activation_identifier
+               FROM license_activations
+               WHERE license_id = ? AND status = 'active'
+               ORDER BY last_seen_at ASC, id ASC LIMIT 1`
+            ).bind(license.id).first();
+      }
+      if (Number(activeCount?.count || 0) < Number(license.seats || 1) ||
+          (provisionalReplacement && provisionalReplacement.activation_identifier !== activationIdentifier)) {
+        status = "approved";
+        autoApprovalMode = "provisional_7d";
+        autoReplacedActivation = provisionalReplacement;
+        autoDecisionReason = provisionalReplacement
+          ? `${AUTO_PROVISIONAL_7D_REASON} (provisionally replacing ${provisionalReplacement.installation_id})`
+          : AUTO_PROVISIONAL_7D_REASON;
+      }
+    }
+  }
+
   const requestId = crypto.randomUUID();
   if (autoApprovalMode === "same_hardware_reinstall") {
     const batchResults = await env.DB.batch([
@@ -1853,6 +1927,39 @@ async function requestLicenseReactivation(request, env, origin) {
     if (Number(batchResults?.[0]?.meta?.changes || 0) !== 1 ||
         Number(batchResults?.[1]?.meta?.changes || 0) !== 1) {
       return json({ ok: false, error: "The reactivation request could not be completed automatically; refresh and try again" }, 409, origin);
+    }
+  } else if (autoApprovalMode === "provisional_7d") {
+    const batchStatements = [];
+    if (autoReplacedActivation) {
+      batchStatements.push(
+        env.DB.prepare(
+          `UPDATE license_activations
+           SET status = 'revoked',
+               review_status = 'auto_surrendered',
+               decision_reason = 'Provisionally replaced pending 7-day verification',
+               deactivated_at = datetime('now')
+           WHERE id = ? AND license_id = ? AND status = 'active'`
+        ).bind(autoReplacedActivation.id, license.id),
+      );
+    }
+    batchStatements.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO license_reactivation_requests
+           (request_id, license_id, customer_id, organization_id, requester_person_id,
+            product_code, company_binding, installation_id, activation_identifier,
+            refresh_public_key, status, replaced_activation_id, decision_reason, reviewed_at,
+            surrender_confirmed, surrender_reason, surrendered_activation_id, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, datetime('now'), ?, ?, ?, datetime('now', '+7 days'))`
+      ).bind(
+        requestId, license.id, session.account_id, license.organization_id, session.person_id,
+        license.product_code, license.company_binding, installationId, activationIdentifier,
+        refreshPublicKey, autoReplacedActivation ? autoReplacedActivation.id : null, autoDecisionReason,
+        surrenderConfirmed ? 1 : 0, surrenderReason, surrenderedActivationId,
+      ),
+    );
+    const batchResults = await env.DB.batch(batchStatements);
+    if (Number(batchResults?.[batchResults.length - 1]?.meta?.changes || 0) !== 1) {
+      return json({ ok: false, error: "The provisional reactivation could not be saved; refresh and try again" }, 409, origin);
     }
   } else if (autoApprovalMode === "emergency_replacement") {
     const emergencyTransferId = crypto.randomUUID();
@@ -2383,12 +2490,67 @@ async function activateLicense(request, env, origin) {
     return json({ ok: false, error: "License is not registered for this company" }, 404, origin);
   }
 
+  // Hardware churn check: if >= HARDWARE_CHURN_LIMIT_7D distinct non-surrendered hardware IDs activated in 7d, auto-suspend
+  const seatsTotal = Number(license.seats || 1);
+  const bypassChurnForExplicitApprovedTransfer = usesAccountReactivation &&
+    !String(reactivationRequest?.decision_reason || "").includes("[PROVISIONAL_7D]") &&
+    (String(reactivationRequest?.decision_reason || "").includes("self-service") ||
+     String(reactivationRequest?.decision_reason || "").includes("same installation_id") ||
+     String(reactivationRequest?.decision_reason || "").includes("emergency device replacement"));
+  if (!existing && !emailSameHardware && !bypassChurnForExplicitApprovedTransfer) {
+    const churnRow = await env.DB.prepare(
+      `SELECT COUNT(DISTINCT installation_id) AS distinct_hw
+       FROM license_activations
+       WHERE license_id = ?
+         AND installation_id != ?
+         AND activated_at >= datetime('now', '-7 days')`
+    ).bind(license.id, installationId).first();
+    const churnLimit = Math.max(HARDWARE_CHURN_LIMIT_7D, seatsTotal * 2 + 2);
+    if (Number(churnRow?.distinct_hw || 0) + 1 >= churnLimit) {
+      const churnReason = `Suspended automatically: ${Number(churnRow?.distinct_hw || 0) + 1} distinct hardware installations attempted within 7 days (limit ${churnLimit - 1}).`;
+      await env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'SUSPENDED',
+             suspension_reason_code = 'EXCESSIVE_HARDWARE_CHURN_7D',
+             suspension_reason = ?,
+             suspended_by = 'SYSTEM_RISK_ENGINE',
+             suspended_at = datetime('now'),
+             risk_score = 90
+         WHERE id = ? AND status = 'ACTIVE'`
+      ).bind(churnReason, license.id).run();
+      await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
+        "LICENSE_SUSPENDED", license.status, "SUSPENDED",
+        { reason_code: "EXCESSIVE_HARDWARE_CHURN_7D", reason: churnReason, installation_id: installationId });
+      await writeAudit(env, request, reactivationSession || { person_id: null, organization_id: license.organization_id },
+        "LICENSE_AUTO_SUSPENDED_RISK", "license", license.id, { status: license.status },
+        { status: "SUSPENDED", reason_code: "EXCESSIVE_HARDWARE_CHURN_7D", reason: churnReason });
+      return json({
+        ok: false,
+        reason_code: "EXCESSIVE_HARDWARE_CHURN_7D",
+        error: churnReason,
+      }, 403, origin);
+    }
+  }
+
+  const isProvisionalActivation = !existing && !emailSameHardware &&
+    (!usesAccountReactivation ||
+      String(reactivationRequest?.decision_reason || "").includes("[PROVISIONAL_7D]") ||
+      String(reactivationRequest?.decision_reason || "").includes("available license seat"));
+  const activationReviewStatus = existing ? "cleared" : (isProvisionalActivation ? "provisional" : "cleared");
+  const provisionalExpiresAt = activationReviewStatus === "provisional"
+    ? new Date(Date.now() + PROVISIONAL_REVIEW_DAYS * 86400000).toISOString().replace("T", " ").slice(0, 19)
+    : null;
+  const activationMeta = {
+    review_status: activationReviewStatus,
+    provisional_expires_at: provisionalExpiresAt,
+    decision_reason: activationReviewStatus === "provisional" ? AUTO_PROVISIONAL_7D_REASON : null,
+  };
+
   const signed = await buildSignedLicenseArtifact(
-    env, license, installationId, activationIdentifier, companyBinding, entitlements, license.status,
+    env, license, installationId, activationIdentifier, companyBinding, entitlements, license.status, activationMeta,
   );
   if (signed.error) return json({ ok: false, error: signed.error }, signed.status, origin);
 
-  const seatsTotal = Number(license.seats || 1);
   const currentActiveCount = Number(activeCount?.count || 0);
   let approvalMode;
   let approvalRemark;
@@ -2441,8 +2603,9 @@ async function activateLicense(request, env, origin) {
   activationStatements.push(
     env.DB.prepare(
       `INSERT OR IGNORE INTO license_activations
-       (license_id, installation_id, activation_identifier, refresh_public_key, metadata_json)
-       SELECT ?, ?, ?, ?, ?
+       (license_id, installation_id, activation_identifier, refresh_public_key,
+        review_status, provisional_expires_at, decision_reason, metadata_json)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
        WHERE (? IS NULL OR EXISTS (
          SELECT 1 FROM license_email_verifications
          WHERE challenge_id = ? AND purpose = 'activation' AND consumed_at IS NOT NULL
@@ -2455,7 +2618,8 @@ async function activateLicense(request, env, origin) {
          SELECT COUNT(*) FROM license_activations WHERE license_id = ? AND status = 'active'
        ) < ?)`
     ).bind(
-      license.id, installationId, activationIdentifier, refreshPublicKey, metadata,
+      license.id, installationId, activationIdentifier, refreshPublicKey,
+      activationReviewStatus, provisionalExpiresAt, approvalRemark, metadata,
       emailChallenge ? emailChallengeId : null, emailChallengeId, installationId, activationIdentifier,
       license.id, activationIdentifier, installationId, license.id, seatsTotal,
     ),
@@ -2607,8 +2771,11 @@ async function refreshLicense(request, env, origin) {
   const activationMatches = await env.DB.prepare(
     `SELECT l.id, l.customer_id, l.product_id, l.serial_number, l.offline_validity_days,
             l.status, l.starts_at, l.expires_at, l.seats,
+            l.suspension_reason_code, l.suspension_reason, l.risk_score,
             p.slug AS product_code, p.billing_period, le.edition_id, pe.code AS edition_code,
-            l.organization_id, la.status AS activation_status, la.refresh_public_key
+            l.organization_id, la.id AS activation_id, la.status AS activation_status,
+            la.review_status AS activation_review_status, la.provisional_expires_at,
+            la.decision_reason AS activation_decision_reason, la.refresh_public_key
      FROM licenses l
      JOIN products p ON p.id = l.product_id
      JOIN organizations o ON o.id = l.organization_id AND o.status = 'active'
@@ -2668,9 +2835,112 @@ async function refreshLicense(request, env, origin) {
     return json({ ok: false, error: "Refresh request has already been used" }, 409, origin);
   }
 
+  // Automated inline governance evaluation during heartbeat refresh
+  if (license.status === "ACTIVE") {
+    // 1) Detect concurrency when a provisionally auto-surrendered old device still calls refresh within 7 days
+    if (license.activation_status === "revoked" && license.activation_review_status === "auto_surrendered") {
+      const competingProvisional = await env.DB.prepare(
+        `SELECT id, installation_id FROM license_activations
+         WHERE license_id = ? AND status = 'active' AND review_status = 'provisional'
+           AND installation_id != ? LIMIT 1`
+      ).bind(license.id, installationId).first();
+      if (competingProvisional) {
+        const dualReason = `Suspended automatically: previously replaced device (${installationId}) called refresh while provisional installation (${competingProvisional.installation_id}) is active.`;
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE licenses
+             SET status = 'SUSPENDED',
+                 suspension_reason_code = 'DUAL_CONCURRENT_SEAT_ABUSE',
+                 suspension_reason = ?,
+                 suspended_by = 'SYSTEM_RISK_ENGINE',
+                 suspended_at = datetime('now'),
+                 risk_score = 85
+             WHERE id = ? AND status = 'ACTIVE'`
+          ).bind(dualReason, license.id),
+          env.DB.prepare(
+            `UPDATE license_activations
+             SET review_status = 'flagged',
+                 decision_reason = ?
+             WHERE id = ? AND status = 'active'`
+          ).bind(dualReason, competingProvisional.id),
+        ]);
+        license.status = "SUSPENDED";
+        license.suspension_reason_code = "DUAL_CONCURRENT_SEAT_ABUSE";
+        license.suspension_reason = dualReason;
+        license.risk_score = 85;
+        await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
+          "LICENSE_SUSPENDED", "ACTIVE", "SUSPENDED",
+          { reason_code: "DUAL_CONCURRENT_SEAT_ABUSE", reason: dualReason, competing_installation_id: competingProvisional.installation_id, revoked_installation_id: installationId });
+        await writeAudit(env, request, { person_id: null, organization_id: license.organization_id },
+          "LICENSE_AUTO_SUSPENDED_RISK", "license", license.id, { status: "ACTIVE" },
+          { status: "SUSPENDED", reason_code: "DUAL_CONCURRENT_SEAT_ABUSE", reason: dualReason });
+      }
+    }
+
+    // 2) Detect > seats distinct active hardware IDs seen in the last 24h
+    const recentConcurrent = await env.DB.prepare(
+      `SELECT COUNT(DISTINCT installation_id) AS recent_hw
+       FROM license_activations
+       WHERE license_id = ? AND status = 'active'
+         AND last_seen_at >= datetime('now', '-24 hours')`
+    ).bind(license.id).first();
+    if (license.status === "ACTIVE" && license.activation_status === "active" &&
+        Number(recentConcurrent?.recent_hw || 0) > Number(license.seats || 1)) {
+      const seatReason = `Suspended automatically: ${Number(recentConcurrent?.recent_hw || 0)} distinct installations refreshed within 24 hours (licensed seats: ${Number(license.seats || 1)}).`;
+      await env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'SUSPENDED',
+             suspension_reason_code = 'DUAL_CONCURRENT_SEAT_ABUSE',
+             suspension_reason = ?,
+             suspended_by = 'SYSTEM_RISK_ENGINE',
+             suspended_at = datetime('now'),
+             risk_score = 85
+         WHERE id = ? AND status = 'ACTIVE'`
+      ).bind(seatReason, license.id).run();
+      license.status = "SUSPENDED";
+      license.suspension_reason_code = "DUAL_CONCURRENT_SEAT_ABUSE";
+      license.suspension_reason = seatReason;
+      license.risk_score = 85;
+      await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
+        "LICENSE_SUSPENDED", "ACTIVE", "SUSPENDED",
+        { reason_code: "DUAL_CONCURRENT_SEAT_ABUSE", reason: seatReason });
+    }
+
+    // 3) Day-7 silent timeout auto-approval: if clean & provisional_expires_at passed without human reject/suspend -> clear automatically!
+    if (license.status === "ACTIVE" && license.activation_status === "active" &&
+        license.activation_review_status === "provisional" &&
+        license.provisional_expires_at &&
+        Number(license.risk_score || 0) < 50) {
+      const cleared = await env.DB.prepare(
+        `UPDATE license_activations
+         SET review_status = 'cleared',
+             reviewed_at = datetime('now'),
+             decision_reason = ?
+         WHERE id = ? AND status = 'active' AND review_status = 'provisional'
+           AND provisional_expires_at <= datetime('now')`
+      ).bind(AUTO_TIMEOUT_7D_REASON, license.activation_id).run();
+      if (Number(cleared?.meta?.changes || 0) === 1) {
+        license.activation_review_status = "cleared";
+        license.activation_decision_reason = AUTO_TIMEOUT_7D_REASON;
+        await recordLicenseEvent(env, { id: license.id, organization_id: license.organization_id }, null,
+          "LICENSE_ACTIVATED", "ACTIVE", "ACTIVE",
+          { sub_event: "AUTO_APPROVED_SILENT_TIMEOUT_7D", activation_id: license.activation_id, installation_id: installationId, reason: AUTO_TIMEOUT_7D_REASON });
+        await writeAudit(env, request, { person_id: null, organization_id: license.organization_id },
+          "LICENSE_AUTO_APPROVED_SILENT_TIMEOUT_7D", "license_activation", license.activation_id,
+          { review_status: "provisional" }, { review_status: "cleared", reason: AUTO_TIMEOUT_7D_REASON });
+      }
+    }
+  }
+
   const effectiveStatus = license.activation_status === "revoked" ? "SUSPENDED" : license.status;
   const signed = await buildSignedLicenseArtifact(
     env, license, installationId, activationIdentifier, companyBinding, entitlements, effectiveStatus,
+    {
+      review_status: license.activation_review_status,
+      provisional_expires_at: license.provisional_expires_at,
+      decision_reason: license.activation_decision_reason,
+      revoked: license.activation_status === "revoked",
+    },
   );
   if (signed.error) return json({ ok: false, error: signed.error }, signed.status, origin);
 
@@ -2862,6 +3132,436 @@ async function manageLicenseActivation(request, env, origin) {
   }, 200, origin);
 }
 
+async function runLicenseGovernanceSweep(env) {
+  const autoSurrendered = await env.DB.prepare(
+    `SELECT stale.id AS stale_id, stale.license_id, stale.installation_id AS stale_hw,
+            l.organization_id, l.status AS license_status,
+            prov.id AS provisional_id, prov.installation_id AS provisional_hw
+     FROM license_activations stale
+     JOIN licenses l ON l.id = stale.license_id
+     JOIN license_activations prov ON prov.license_id = stale.license_id
+       AND prov.id != stale.id
+       AND prov.status = 'active'
+       AND prov.review_status = 'provisional'
+     WHERE stale.status = 'active'
+       AND stale.id != prov.id
+       AND stale.last_seen_at <= datetime('now', '-72 hours')
+       AND l.status = 'ACTIVE'
+       AND (SELECT COUNT(*) FROM license_activations a WHERE a.license_id = l.id AND a.status = 'active') >= l.seats
+     LIMIT 100`
+  ).all();
+
+  let surrenderedCount = 0;
+  for (const row of autoSurrendered.results || []) {
+    const res = await env.DB.prepare(
+      `UPDATE license_activations
+       SET status = 'revoked',
+           review_status = 'auto_surrendered',
+           decision_reason = 'Auto-surrendered after 72h inactivity following device transfer',
+           deactivated_at = datetime('now')
+       WHERE id = ? AND status = 'active'`
+    ).bind(row.stale_id).run();
+    if (Number(res?.meta?.changes || 0) === 1) {
+      surrenderedCount += 1;
+      await env.DB.prepare(
+        `UPDATE license_activations
+         SET review_status = 'cleared',
+             reviewed_at = datetime('now'),
+             decision_reason = 'Auto-cleared after prior device became inactive (>72h)'
+         WHERE id = ? AND status = 'active' AND review_status = 'provisional'`
+      ).bind(row.provisional_id).run();
+      await recordLicenseEvent(env, { id: row.license_id, organization_id: row.organization_id }, null,
+        "ACTIVATION_REVOKED", row.license_status, row.license_status,
+        {
+          sub_event: "AUTO_SURRENDERED_INACTIVE_REPLACED",
+          activation_id: row.stale_id,
+          installation_id: row.stale_hw,
+          provisional_installation_id: row.provisional_hw,
+        });
+    }
+  }
+
+  // 2) Day-7 silent timeout auto-approve for clean provisional activations where no admin/partner acted
+  const expiredClean = await env.DB.prepare(
+    `SELECT la.id AS activation_id, la.license_id, la.installation_id,
+            l.organization_id, l.status AS license_status
+     FROM license_activations la
+     JOIN licenses l ON l.id = la.license_id
+     WHERE la.status = 'active'
+       AND la.review_status = 'provisional'
+       AND la.provisional_expires_at IS NOT NULL
+       AND la.provisional_expires_at <= datetime('now')
+       AND l.status = 'ACTIVE'
+       AND l.risk_score < 50
+     LIMIT 200`
+  ).all();
+
+  let autoApprovedCount = 0;
+  for (const row of expiredClean.results || []) {
+    const res = await env.DB.prepare(
+      `UPDATE license_activations
+       SET review_status = 'cleared',
+           reviewed_at = datetime('now'),
+           decision_reason = ?
+       WHERE id = ? AND status = 'active' AND review_status = 'provisional'`
+    ).bind(AUTO_TIMEOUT_7D_REASON, row.activation_id).run();
+    if (Number(res?.meta?.changes || 0) === 1) {
+      autoApprovedCount += 1;
+      await recordLicenseEvent(env, { id: row.license_id, organization_id: row.organization_id }, null,
+        "LICENSE_ACTIVATED", "ACTIVE", "ACTIVE",
+        { sub_event: "AUTO_APPROVED_SILENT_TIMEOUT_7D", activation_id: row.activation_id, installation_id: row.installation_id, reason: AUTO_TIMEOUT_7D_REASON });
+    }
+  }
+
+  // 3) Day-7 silent timeout auto-approve for untouched pending reactivation requests (if license is clean & seat open)
+  const untouchedPending = await env.DB.prepare(
+    `SELECT r.request_id, r.license_id, r.installation_id, l.organization_id, l.seats
+     FROM license_reactivation_requests r
+     JOIN licenses l ON l.id = r.license_id
+     WHERE r.status = 'pending'
+       AND r.created_at <= datetime('now', '-7 days')
+       AND l.status = 'ACTIVE'
+       AND l.risk_score < 50
+       AND (SELECT COUNT(*) FROM license_activations la WHERE la.license_id = l.id AND la.status = 'active') < l.seats
+     LIMIT 100`
+  ).all();
+
+  let pendingAutoApprovedCount = 0;
+  for (const row of untouchedPending.results || []) {
+    const res = await env.DB.prepare(
+      `UPDATE license_reactivation_requests
+       SET status = 'approved',
+           decision_reason = ?,
+           reviewed_at = datetime('now'),
+           expires_at = datetime('now', '+7 days')
+       WHERE request_id = ? AND status = 'pending'`
+    ).bind(AUTO_TIMEOUT_7D_REASON, row.request_id).run();
+    if (Number(res?.meta?.changes || 0) === 1) {
+      pendingAutoApprovedCount += 1;
+      await recordLicenseEvent(env, { id: row.license_id, organization_id: row.organization_id }, null,
+        "LICENSE_ACTIVATED", "ACTIVE", "ACTIVE",
+        { sub_event: "AUTO_APPROVED_SILENT_TIMEOUT_7D", request_id: row.request_id, installation_id: row.installation_id });
+    }
+  }
+
+  // 4) Hold/suspend high-risk provisional activations whose 7-day window expired with unresolved risk
+  const expiredRisky = await env.DB.prepare(
+    `SELECT la.id AS activation_id, la.license_id, la.installation_id, l.organization_id, l.risk_score
+     FROM license_activations la
+     JOIN licenses l ON l.id = la.license_id
+     WHERE la.status = 'active'
+       AND la.review_status IN ('provisional', 'flagged')
+       AND la.provisional_expires_at IS NOT NULL
+       AND la.provisional_expires_at <= datetime('now')
+       AND l.status = 'ACTIVE'
+       AND l.risk_score >= 50
+     LIMIT 100`
+  ).all();
+
+  let suspendedCount = 0;
+  for (const row of expiredRisky.results || []) {
+    const holdReason = `Suspended automatically: 7-day provisional review expired with unresolved risk score ${row.risk_score}.`;
+    const batchRes = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'SUSPENDED',
+             suspension_reason_code = 'PROVISIONAL_HIGH_RISK_HOLD',
+             suspension_reason = ?,
+             suspended_by = 'SYSTEM_RISK_ENGINE',
+             suspended_at = datetime('now')
+         WHERE id = ? AND status = 'ACTIVE'`
+      ).bind(holdReason, row.license_id),
+      env.DB.prepare(
+        `UPDATE license_activations
+         SET review_status = 'suspended',
+             decision_reason = ?
+         WHERE id = ? AND status = 'active'`
+      ).bind(holdReason, row.activation_id),
+    ]);
+    if (Number(batchRes?.[0]?.meta?.changes || 0) === 1) {
+      suspendedCount += 1;
+      await recordLicenseEvent(env, { id: row.license_id, organization_id: row.organization_id }, null,
+        "LICENSE_SUSPENDED", "ACTIVE", "SUSPENDED",
+        { reason_code: "PROVISIONAL_HIGH_RISK_HOLD", reason: holdReason, activation_id: row.activation_id });
+    }
+  }
+
+  return {
+    surrendered_count: surrenderedCount,
+    auto_approved_count: autoApprovedCount + pendingAutoApprovedCount,
+    suspended_count: suspendedCount,
+  };
+}
+
+async function applyLicenseGovernanceDecision(env, request, actor, license, action, { activationId = null, reason }) {
+  if (action === "approve_clear" || action === "unsuspend") {
+    const isCriticalRisk = Number(license.risk_score || 0) >= 70 ||
+      license.suspension_reason_code === "EXCESSIVE_HARDWARE_CHURN_7D";
+    if (actor.member_role === "staff" && isCriticalRisk) {
+      return json({ ok: false, error: "Critical risk overrides require Admin or Super Admin approval" }, 403);
+    }
+    const batch = [
+      env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'ACTIVE',
+             suspension_reason_code = NULL,
+             suspension_reason = NULL,
+             suspended_by = NULL,
+             suspended_at = NULL,
+             risk_score = 0
+         WHERE id = ?`
+      ).bind(license.id),
+      env.DB.prepare(
+        `UPDATE license_activations
+         SET review_status = 'cleared',
+             reviewed_by_person_id = ?,
+             reviewed_at = datetime('now'),
+             decision_reason = ?
+         WHERE license_id = ? AND status = 'active' ${activationId ? "AND id = ?" : ""}`
+      ).bind(...(activationId ? [actor.person_id, reason, license.id, activationId] : [actor.person_id, reason, license.id])),
+    ];
+    await env.DB.batch(batch);
+    const eventType = license.status === "SUSPENDED" ? "LICENSE_REACTIVATED" : "LICENSE_ACTIVATED";
+    await recordLicenseEvent(env, license, actor, eventType, license.status, "ACTIVE", {
+      sub_event: "GOVERNANCE_APPROVED_CLEARED",
+      activation_id: activationId,
+      reason,
+    });
+    await writeAudit(env, request, actor, "LICENSE_GOVERNANCE_APPROVED", "license", license.id,
+      { status: license.status }, { status: "ACTIVE", reason });
+    return json({ ok: true, status: "ACTIVE", review_status: "cleared", reason });
+  }
+
+  if (action === "reject_surrender") {
+    if (!activationId) return json({ ok: false, error: "activation_id is required to reject or surrender an installation" }, 400);
+    const res = await env.DB.prepare(
+      `UPDATE license_activations
+       SET status = 'revoked',
+           review_status = 'suspended',
+           decision_reason = ?,
+           reviewed_by_person_id = ?,
+           reviewed_at = datetime('now'),
+           deactivated_at = datetime('now')
+       WHERE id = ? AND license_id = ? AND status = 'active'`
+    ).bind(reason, actor.person_id, activationId, license.id).run();
+    if (Number(res?.meta?.changes || 0) !== 1) {
+      return json({ ok: false, error: "Active installation not found for this license" }, 404);
+    }
+    await recordLicenseEvent(env, license, actor, "ACTIVATION_REVOKED", license.status, license.status, {
+      sub_event: "GOVERNANCE_REJECTED_SURRENDERED",
+      activation_id: activationId,
+      reason,
+    });
+    await writeAudit(env, request, actor, "LICENSE_ACTIVATION_REJECTED", "license_activation", activationId,
+      { status: "active" }, { status: "revoked", reason });
+    return json({ ok: true, activation_id: activationId, status: "revoked", reason });
+  }
+
+  if (action === "suspend") {
+    if (license.status === "SUSPENDED") return json({ ok: false, error: "License is already suspended" }, 409);
+    await env.DB.prepare(
+      `UPDATE licenses
+       SET status = 'SUSPENDED',
+           suspension_reason_code = 'ADMIN_SUSPENDED',
+           suspension_reason = ?,
+           suspended_by = ?,
+           suspended_at = datetime('now')
+       WHERE id = ?`
+    ).bind(reason, actor.email || String(actor.person_id), license.id).run();
+    await recordLicenseEvent(env, license, actor, "LICENSE_SUSPENDED", license.status, "SUSPENDED", { reason });
+    await writeAudit(env, request, actor, "LICENSE_SUSPENDED", "license", license.id,
+      { status: license.status }, { status: "SUSPENDED", reason });
+    return json({ ok: true, status: "SUSPENDED", reason });
+  }
+
+  return json({ ok: false, error: "Unsupported governance action" }, 400);
+}
+
+async function handleAdminLicenseGovernance(request, env, origin) {
+  const session = await requirePermission(request, env, "license.reactivation.review");
+  if (!session) return json({ ok: false, error: "License review permission required" }, 403, origin);
+
+  if (request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT l.id AS license_id, l.serial_number, l.status AS license_status,
+              l.suspension_reason_code, l.suspension_reason, l.suspended_by, l.suspended_at, l.risk_score,
+              l.starts_at, l.expires_at, l.seats,
+              o.name AS organization_name, c.email AS customer_email, c.phone AS customer_phone,
+              la.id AS activation_id, la.installation_id, la.activation_identifier,
+              la.status AS activation_status, la.review_status, la.provisional_expires_at,
+              la.decision_reason, la.activated_at, la.last_seen_at
+       FROM licenses l
+       JOIN organizations o ON o.id = l.organization_id
+       JOIN customers c ON c.id = l.customer_id
+       LEFT JOIN license_activations la ON la.license_id = l.id AND la.status = 'active'
+       WHERE l.status = 'SUSPENDED'
+          OR l.risk_score > 0
+          OR la.review_status IN ('provisional', 'flagged', 'suspended')
+       ORDER BY l.risk_score DESC, l.id DESC, la.id DESC
+       LIMIT 100`
+    ).all();
+    return json({ ok: true, items: results || [] }, 200, origin, { "Cache-Control": "no-store" });
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "A valid JSON governance request is required" }, 400, origin);
+  }
+  const action = body?.action;
+  if (action === "sweep") {
+    const summary = await runLicenseGovernanceSweep(env);
+    return json({ ok: true, sweep: summary }, 200, origin);
+  }
+  const licenseId = numericId(body?.license_id);
+  const activationId = body?.activation_id == null ? null : numericId(body.activation_id);
+  const reason = boundedString(body?.reason, 500);
+  if (!licenseId || !reason || reason.length < 10) {
+    return json({ ok: false, error: "license_id and an audit reason of at least 10 characters are required" }, 400, origin);
+  }
+  const license = await getLicenseRecord(env, licenseId);
+  if (!license) return json({ ok: false, error: "License not found" }, 404, origin);
+  const licenseDetails = await env.DB.prepare(
+    "SELECT id, organization_id, status, risk_score, suspension_reason_code FROM licenses WHERE id = ?"
+  ).bind(licenseId).first();
+  return await applyLicenseGovernanceDecision(env, request, session, licenseDetails, action, { activationId, reason });
+}
+
+async function reviewPartnerLicenses(request, env, origin) {
+  const session = await getPartnerSession(request, env);
+  if (!session || !(await hasPartnerPermission(env, session, "partner.license.review"))) {
+    return json({ ok: false, error: "Partner license review access required" }, 403, origin);
+  }
+
+  if (request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT l.id AS license_id, l.serial_number, l.status AS license_status,
+              l.suspension_reason_code, l.suspension_reason, l.risk_score,
+              l.starts_at, l.expires_at, l.seats,
+              o.name AS organization_name, c.email AS customer_email, c.phone AS customer_phone,
+              la.id AS activation_id, la.installation_id, la.review_status, la.provisional_expires_at,
+              la.decision_reason, la.activated_at, la.last_seen_at
+       FROM partner_customer_links pcl
+       JOIN licenses l ON l.organization_id = pcl.customer_organization_id
+       JOIN organizations o ON o.id = l.organization_id
+       JOIN customers c ON c.id = l.customer_id
+       LEFT JOIN license_activations la ON la.license_id = l.id AND la.status = 'active'
+       WHERE pcl.partner_organization_id = ?
+         AND pcl.status = 'active'
+         AND (l.status = 'SUSPENDED' OR l.risk_score > 0 OR la.review_status IN ('provisional', 'flagged', 'suspended'))
+       ORDER BY l.risk_score DESC, l.id DESC
+       LIMIT 100`
+    ).bind(session.partner_organization_id).all();
+    return json({ ok: true, items: results || [] }, 200, origin, { "Cache-Control": "no-store" });
+  }
+
+  if (request.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405, origin);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "A valid JSON review request is required" }, 400, origin);
+  }
+  const licenseId = numericId(body?.license_id);
+  const activationId = body?.activation_id == null ? null : numericId(body.activation_id);
+  const action = body?.action;
+  const reason = boundedString(body?.reason, 500);
+  if (!licenseId || !reason || reason.length < 10 || !["approve_clear", "reject_surrender", "unsuspend"].includes(action)) {
+    return json({ ok: false, error: "A valid license_id, action, and reason (>= 10 chars) are required" }, 400, origin);
+  }
+  const linked = await env.DB.prepare(
+    `SELECT l.id, l.organization_id, l.status, l.risk_score, l.suspension_reason_code
+     FROM partner_customer_links pcl
+     JOIN licenses l ON l.organization_id = pcl.customer_organization_id
+     WHERE pcl.partner_organization_id = ? AND pcl.status = 'active' AND l.id = ?`
+  ).bind(session.partner_organization_id, licenseId).first();
+  if (!linked) return json({ ok: false, error: "License is not linked to this partner organization" }, 404, origin);
+  if ((action === "approve_clear" || action === "unsuspend") &&
+      (Number(linked.risk_score || 0) >= 70 || linked.suspension_reason_code === "EXCESSIVE_HARDWARE_CHURN_7D")) {
+    return json({ ok: false, error: "High-risk security suspensions require SMRITISYS Admin review" }, 403, origin);
+  }
+  return await applyLicenseGovernanceDecision(env, request, session, linked, action, { activationId, reason });
+}
+
+async function handleCustomerResolveConflict(request, env, origin) {
+  const session = await getCustomerAccountSession(request, env);
+  if (!session) return json({ ok: false, error: "Customer sign-in required" }, 401, origin);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "A valid JSON conflict resolution request is required" }, 400, origin);
+  }
+  const licenseId = numericId(body?.license_id);
+  const surrenderActivationId = numericId(body?.surrender_activation_id);
+  const reason = boundedString(body?.reason, 500) || "Customer owner surrendered duplicate installation";
+  if (!licenseId || !surrenderActivationId) {
+    return json({ ok: false, error: "license_id and surrender_activation_id are required" }, 400, origin);
+  }
+
+  const license = await env.DB.prepare(
+    `SELECT id, organization_id, status, suspension_reason_code, risk_score
+     FROM licenses
+     WHERE id = ? AND customer_id = ?`
+  ).bind(licenseId, session.account_id).first();
+  if (!license) return json({ ok: false, error: "License not found for this customer account" }, 404, origin);
+  if (license.suspension_reason_code === "EXCESSIVE_HARDWARE_CHURN_7D" || Number(license.risk_score || 0) >= 90) {
+    return json({ ok: false, error: "This security lock requires administrator review" }, 403, origin);
+  }
+  const target = await env.DB.prepare(
+    `SELECT id, installation_id, status FROM license_activations WHERE id = ? AND license_id = ?`
+  ).bind(surrenderActivationId, license.id).first();
+  if (!target) return json({ ok: false, error: "Installation record not found" }, 404, origin);
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE license_activations
+       SET status = 'revoked',
+           review_status = 'auto_surrendered',
+           decision_reason = ?,
+           reviewed_by_person_id = ?,
+           reviewed_at = datetime('now'),
+           deactivated_at = datetime('now')
+       WHERE id = ? AND license_id = ?`
+    ).bind(reason, session.person_id, target.id, license.id),
+    env.DB.prepare(
+      `UPDATE license_activations
+       SET review_status = 'cleared',
+           reviewed_by_person_id = ?,
+           reviewed_at = datetime('now'),
+           decision_reason = 'Cleared after customer surrendered conflicting installation'
+       WHERE license_id = ? AND status = 'active' AND id != ?`
+    ).bind(session.person_id, license.id, target.id),
+    env.DB.prepare(
+      `UPDATE licenses
+       SET status = 'ACTIVE',
+           suspension_reason_code = NULL,
+           suspension_reason = NULL,
+           suspended_by = NULL,
+           suspended_at = NULL,
+           risk_score = 0
+       WHERE id = ?`
+    ).bind(license.id),
+  ]);
+  await recordLicenseEvent(env, license, session, "ACTIVATION_REVOKED", license.status, "ACTIVE", {
+    sub_event: "OWNER_CONFIRMED_SURRENDER",
+    surrendered_activation_id: target.id,
+    installation_id: target.installation_id,
+    reason,
+  });
+  await writeAudit(env, request, session, "CUSTOMER_CONFLICT_RESOLVED", "license", license.id,
+    { status: license.status }, { status: "ACTIVE", surrendered_activation_id: target.id, reason });
+
+  return json({
+    ok: true,
+    status: "ACTIVE",
+    surrendered_activation_id: target.id,
+    message: "Conflicting installation surrendered and license restored.",
+  }, 200, origin);
+}
+
 async function requireSuperAdmin(request, env) {
   const session = await requirePermission(request, env, "admin.system");
   if (!session || session.account_type !== "user" || session.member_role !== "super_admin") return null;
@@ -2869,8 +3569,8 @@ async function requireSuperAdmin(request, env) {
 }
 
 async function handleAdminLicenseReactivationRequests(request, env, origin, requestId = null) {
-  const session = await requireSuperAdmin(request, env);
-  if (!session) return json({ ok: false, error: "Super admin access required" }, 403, origin);
+  const session = await requirePermission(request, env, "license.reactivation.review");
+  if (!session) return json({ ok: false, error: "License reactivation review access required" }, 403, origin);
 
   if (request.method === "GET" && !requestId) {
     const { results } = await env.DB.prepare(
@@ -3407,7 +4107,9 @@ async function createLicense(request, env) {
   const editionId = numericId(body.edition_id);
   const status = body.status || "DRAFT";
   const startsAt = body.start_date || new Date().toISOString().slice(0, 10);
-  const expiresAt = body.expiry_date || null;
+  let expiresAt = body.expiry_date || null;
+  if (expiresAt && expiresAt < startsAt) return json({ ok: false, error: "Expiry date must not precede start date" }, 400);
+  expiresAt = enforceMinimumActiveWindow(startsAt, expiresAt);
   const customerEmail = provisionCustomer ? validEmail(body.customer_email) : null;
   const suppliedName = body.customer_name;
   const customerName = suppliedName == null || suppliedName === "" ? null : boundedString(suppliedName, 120);
@@ -4337,18 +5039,32 @@ async function transitionLicense(request, env, licenseId, action) {
     eventType = "LICENSE_SUSPENDED";
     update = {};
   } else {
-    if (!["ACTIVE", "PENDING_RENEWAL", "EXPIRED"].includes(currentStatus)) return json({ ok: false, error: "License cannot be renewed from its current state" }, 409);
+    if (!["ACTIVE", "PENDING_RENEWAL", "EXPIRED", "SUSPENDED"].includes(currentStatus)) return json({ ok: false, error: "License cannot be renewed from its current state" }, 409);
     const startsAt = body.start_date || new Date().toISOString().slice(0, 10);
-    const expiresAt = body.expiry_date;
+    let expiresAt = body.expiry_date;
     if (!expiresAt || expiresAt < startsAt) return json({ ok: false, error: "A valid renewal expiry date is required" }, 400);
+    expiresAt = enforceMinimumActiveWindow(startsAt, expiresAt);
     nextStatus = "ACTIVE";
     eventType = "LICENSE_RENEWED";
     update = { startsAt, expiresAt };
   }
 
   if (action !== "activate") {
-    const statements = [env.DB.prepare("UPDATE licenses SET status = ?, starts_at = COALESCE(?, starts_at), expires_at = COALESCE(?, expires_at) WHERE id = ?")
-      .bind(nextStatus, update?.startsAt || null, update?.expiresAt || null, access.license.id)];
+    const clearSuspension = nextStatus === "ACTIVE";
+    const statements = [env.DB.prepare(
+      `UPDATE licenses
+       SET status = ?,
+           starts_at = COALESCE(?, starts_at),
+           expires_at = COALESCE(?, expires_at),
+           suspension_reason_code = CASE WHEN ? = 1 THEN NULL ELSE suspension_reason_code END,
+           suspension_reason = CASE WHEN ? = 1 THEN NULL ELSE suspension_reason END,
+           suspended_by = CASE WHEN ? = 1 THEN NULL ELSE suspended_by END,
+           suspended_at = CASE WHEN ? = 1 THEN NULL ELSE suspended_at END,
+           risk_score = CASE WHEN ? = 1 THEN 0 ELSE risk_score END
+       WHERE id = ?`
+    ).bind(nextStatus, update?.startsAt || null, update?.expiresAt || null,
+      clearSuspension ? 1 : 0, clearSuspension ? 1 : 0, clearSuspension ? 1 : 0, clearSuspension ? 1 : 0, clearSuspension ? 1 : 0,
+      access.license.id)];
     await env.DB.batch(statements);
   }
   if (eventType) {
@@ -8762,6 +9478,9 @@ export async function onRequest(context) {
     if (path === "license/manage" && request.method === "POST") {
       return await manageLicenseActivation(request, env, origin);
     }
+    if (path === "license/resolve-conflict" && request.method === "POST") {
+      return await handleCustomerResolveConflict(request, env, origin);
+    }
     if (path === "license-verification-keys" && request.method === "GET") return await handlePublicLicenseKeys(env);
     if (path === "demo" && request.method === "POST") return await handleDemo(request, env);
     if (path === "customer-invites/accept" && request.method === "POST") {
@@ -8905,6 +9624,9 @@ export async function onRequest(context) {
     if (path === "partner/deals") {
       return await handlePartnerDeals(request, env);
     }
+    if (path === "partner/license-reviews" && ["GET", "POST"].includes(request.method)) {
+      return await reviewPartnerLicenses(request, env, origin);
+    }
     const partnerDealResponseMatch = path.match(/^partner\/deals\/(\d+)$/);
     if (partnerDealResponseMatch && request.method === "PATCH") {
       const dealId = numericId(partnerDealResponseMatch[1]);
@@ -9000,6 +9722,9 @@ export async function onRequest(context) {
     if (adminReactivationMatch && ["GET", "POST"].includes(request.method)) {
       return await handleAdminLicenseReactivationRequests(request, env, origin, adminReactivationMatch[1]);
     }
+    if (path === "admin/license-governance" && ["GET", "POST"].includes(request.method)) {
+      return await handleAdminLicenseGovernance(request, env, origin);
+    }
     const registrationMatch = path.match(/^admin\/license-registrations\/(\d+)$/);
     if (registrationMatch && request.method === "GET") {
       return await handleAdminControl(request, env, `license-registration:${registrationMatch[1]}`);
@@ -9022,4 +9747,8 @@ export async function onRequest(context) {
   }
 }
 
-export { LICENSE_TRANSITIONS, licenseValidity };
+export async function onScheduled(context) {
+  return await runLicenseGovernanceSweep(context.env);
+}
+
+export { LICENSE_TRANSITIONS, licenseValidity, runLicenseGovernanceSweep };

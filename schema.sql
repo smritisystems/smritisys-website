@@ -314,6 +314,8 @@ INSERT OR IGNORE INTO permissions (name, description) VALUES
   ('license.activate', 'Activate licenses and installations'),
   ('license.renew', 'Renew licenses'),
   ('license.manage_entitlements', 'Manage license entitlements'),
+  ('license.reactivation.review', 'Review provisional licenses, risk suspensions, and reactivation requests'),
+  ('partner.license.review', 'Review provisional licenses and conflicts for assigned customer organizations'),
   ('admin.system', 'Access system administration');
 
 INSERT OR IGNORE INTO role_permissions (role_id, permission_id)
@@ -336,13 +338,13 @@ WHERE r.name IN ('partner_admin', 'partner_member')
 
 INSERT OR IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id FROM roles r CROSS JOIN permissions p
-WHERE r.name = 'partner_admin' AND p.name = 'partner.inventory.reveal';
+WHERE r.name = 'partner_admin' AND p.name IN ('partner.inventory.reveal', 'partner.license.review');
 
 INSERT OR IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id FROM roles r CROSS JOIN permissions p
 WHERE r.name = 'staff' AND p.name IN (
-  'organization.view', 'member.view', 'license.view', 'support.view',
-  'support.manage', 'requirement.view', 'requirement.manage', 'release.view'
+  'organization.view', 'member.view', 'license.view', 'license.reactivation.review',
+  'support.view', 'support.manage', 'requirement.view', 'requirement.manage', 'release.view'
 );
 
 INSERT OR IGNORE INTO role_permissions (role_id, permission_id)
@@ -351,7 +353,7 @@ WHERE r.name = 'admin' AND p.name IN (
   'organization.view', 'organization.manage', 'member.view', 'member.manage',
   'license.view', 'license.manage', 'support.view', 'support.manage',
   'license.create', 'license.update', 'license.suspend', 'license.activate',
-  'license.renew', 'license.manage_entitlements',
+  'license.renew', 'license.manage_entitlements', 'license.reactivation.review',
   'requirement.view', 'requirement.manage', 'release.view', 'release.manage',
   'partner.view', 'partner.manage'
 );
@@ -425,6 +427,11 @@ CREATE TABLE IF NOT EXISTS licenses (
   offline_validity_days INTEGER NOT NULL DEFAULT 14
     CHECK (offline_validity_days BETWEEN 1 AND 365),
   status TEXT DEFAULT 'active',
+  suspension_reason_code TEXT,
+  suspension_reason TEXT,
+  suspended_by TEXT,
+  suspended_at TEXT,
+  risk_score INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE,
   FOREIGN KEY (product_id) REFERENCES products(id)
 );
@@ -529,6 +536,13 @@ CREATE TABLE IF NOT EXISTS license_activations (
   activation_identifier TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
   refresh_public_key TEXT,
+  review_status TEXT NOT NULL DEFAULT 'cleared'
+    CHECK (review_status IN ('cleared', 'provisional', 'flagged', 'auto_surrendered', 'suspended')),
+  provisional_expires_at TEXT,
+  risk_reasons_json TEXT,
+  decision_reason TEXT,
+  reviewed_by_person_id INTEGER REFERENCES people(id),
+  reviewed_at TEXT,
   activated_at TEXT DEFAULT (datetime('now')),
   last_seen_at TEXT DEFAULT (datetime('now')),
   deactivated_at TEXT,
@@ -536,6 +550,8 @@ CREATE TABLE IF NOT EXISTS license_activations (
   UNIQUE(license_id, activation_identifier),
   FOREIGN KEY (license_id) REFERENCES licenses(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_license_activations_provisional
+  ON license_activations(review_status, provisional_expires_at, status);
 
 CREATE TABLE IF NOT EXISTS license_reactivation_requests (
   request_id TEXT PRIMARY KEY,
