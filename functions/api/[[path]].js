@@ -1054,8 +1054,50 @@ const DEFAULT_EVALUATION_POLICY = {
   allow_reports: true,
   allow_backups: true,
   allow_exports: true,
-  locked_modules: ["billing", "inventory_transactions", "accounting", "payroll"],
+  locked_modules: ["billing", "accounting", "payroll"],
 };
+
+const STARTER_CAMPUS_ALLOWLIST_MODULES = [
+  "core",
+  "dashboard",
+  "students",
+  "academic_management",
+  "crm",
+  "forms",
+  "data_management",
+  "billing",
+  "attendance",
+  "staff",
+  "administration",
+  "housekeeping",
+  "training",
+  "reports",
+];
+
+function buildPrathamOneEditionDefaultEntitlements(editionCode, seats = 1) {
+  const code = String(editionCode || "").trim().toLowerCase();
+  if (code === "starter-campus") {
+    return [
+      { key: "max_students", value_type: "number", value_text: null, value_number: 250 },
+      { key: "max_staff", value_type: "number", value_text: null, value_number: 25 },
+      { key: "seats", value_type: "number", value_text: null, value_number: Math.max(1, Number(seats || 1)) },
+      { key: "module_policy", value_type: "text", value_text: "allowlist", value_number: null },
+      ...STARTER_CAMPUS_ALLOWLIST_MODULES.map((mod) => ({
+        key: `module.${mod}`,
+        value_type: "boolean",
+        value_text: "true",
+        value_number: null,
+      })),
+    ];
+  }
+  if (code === "professional-institute" || code === "enterprise-network") {
+    return [
+      { key: "seats", value_type: "number", value_text: null, value_number: Math.max(10, Number(seats || 10)) },
+      { key: "module_policy", value_type: "text", value_text: "optout", value_number: null },
+    ];
+  }
+  return [];
+}
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PRATHAM_HARDWARE_ID_PATTERN = /^PRATHAM-(?:[0-9A-F]{4}-){3}[0-9A-F]{4}$/i;
 
@@ -1247,9 +1289,10 @@ function constantTimeHexEqual(left, right) {
 async function claimLicenseCode(env, { serialNumber, activationKey, productCode, companyBinding, installationId, activationIdentifier, registration }) {
   const activationKeyHash = await sha256Hex(activationKey);
   const code = await env.DB.prepare(
-    `SELECT c.*, p.slug AS product_code, p.billing_period
+    `SELECT c.*, p.slug AS product_code, p.billing_period, e.code AS edition_code
      FROM license_code_inventory c
      JOIN products p ON p.id = c.product_id
+     LEFT JOIN product_editions e ON e.id = c.edition_id
      WHERE c.serial_number = ?`
   ).bind(serialNumber).first();
   if (!code || !constantTimeHexEqual(code.activation_key_hash, activationKeyHash) || code.product_code !== productCode) {
@@ -1451,10 +1494,34 @@ async function claimLicenseCode(env, { serialNumber, activationKey, productCode,
     `INSERT INTO license_editions (license_id, edition_id)
      SELECT id, ? FROM licenses WHERE license_key = ?`
   ).bind(code.edition_id, generatedLicenseKey));
-  const entitlements = [
+  let storedBatchEntitlements = [];
+  if (code.entitlements_json) {
+    try {
+      const parsedBatch = JSON.parse(code.entitlements_json);
+      if (Array.isArray(parsedBatch)) storedBatchEntitlements = parsedBatch;
+    } catch {
+      storedBatchEntitlements = [];
+    }
+  }
+  const editionDefaults = storedBatchEntitlements.length
+    ? storedBatchEntitlements
+    : buildPrathamOneEditionDefaultEntitlements(code.edition_code, code.seats);
+  const baseEntitlements = [
     { key: "company.binding", value_type: "text", value_text: companyBinding, value_number: null },
     { key: "license.model", value_type: "text", value_text: code.license_model, value_number: null },
   ];
+  const seenKeys = new Set(baseEntitlements.map((item) => item.key));
+  const entitlements = [...baseEntitlements];
+  for (const item of editionDefaults) {
+    if (!item || typeof item.key !== "string" || seenKeys.has(item.key)) continue;
+    seenKeys.add(item.key);
+    entitlements.push({
+      key: item.key,
+      value_type: item.value_type,
+      value_text: item.value_text ?? null,
+      value_number: item.value_number ?? null,
+    });
+  }
   for (const entitlement of entitlements) {
     statements.push(env.DB.prepare(
       `INSERT INTO license_entitlements (license_id, entitlement_key, value_type, value_text, value_number)
@@ -4328,11 +4395,18 @@ async function handleLicenseCodeBatches(request, env) {
   }
 
   const product = await env.DB.prepare(
-    `SELECT p.id, e.id AS edition_id
+    `SELECT p.id, e.id AS edition_id, e.code AS edition_code
      FROM products p JOIN product_editions e ON e.product_id = p.id
      WHERE p.id = ? AND e.id = ? AND p.status = 'active' AND e.status = 'active'`
   ).bind(productId, editionId).first();
   if (!product) return json({ ok: false, error: "Product and edition do not match or are inactive" }, 400);
+  let customBatchEntitlements = null;
+  if (body.entitlements != null) {
+    customBatchEntitlements = normalizeEntitlements(body.entitlements);
+    if (!customBatchEntitlements) {
+      return json({ ok: false, error: "Provide valid batch entitlements (max 50 items)" }, 400);
+    }
+  }
   const encryption = await loadLicenseCodeEncryptionKey(env);
   if (!encryption.key) {
     return json({
@@ -4344,7 +4418,9 @@ async function handleLicenseCodeBatches(request, env) {
   }
 
   const batchId = crypto.randomUUID();
-  const batchEntitlements = "[]";
+  const batchEntitlements = JSON.stringify(
+    customBatchEntitlements ?? buildPrathamOneEditionDefaultEntitlements(product.edition_code, seats)
+  );
   const codes = [];
   const statements = [];
   const { results: existingSerialRows } = await env.DB.prepare(

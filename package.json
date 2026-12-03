@@ -9,5 +9,8 @@
   "devDependencies": {
     "tailwindcss": "^3.4.17",
     "wrangler": "^4.162.0"
+  },
+  "overrides": {
+    "ws": "^8.23.1"
   }
 }
