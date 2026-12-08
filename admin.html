@@ -560,14 +560,18 @@
           <div id="adminLicenseCodesList" class="card hidden"></div>
         </section>
         <section class="admin-product-panel" id="adminProductPanelLicenses" role="tabpanel" aria-labelledby="adminProductTabLicenses" data-product-panel="licenses" hidden>
-          <div class="section-head dashboard-head"><div><span class="eyebrow">Customer account workflow</span><h2>License reactivation review</h2></div><button id="adminReactivationRefresh" class="secondary" type="button">Refresh requests</button></div>
-          <p class="muted">Before approval, call the customer's registered phone. If the license is at capacity, select the active installation being replaced. Device transfer cooldown exceptions must be explicitly confirmed and explained.</p>
+          <div class="section-head dashboard-head"><div><span class="eyebrow">Risk &amp; provisional authority</span><h2>Governance &amp; override queue</h2></div><div class="form-actions"><button id="adminGovernanceSweep" class="secondary" type="button">Run 7-day sweep</button><button id="adminGovernanceRefresh" class="secondary" type="button">Refresh governance</button></div></div>
+          <p class="muted">Approve provisional 7-day activations, unsuspend risk or churn holds, or release active installations immediately with full audit logging.</p>
+          <div id="adminGovernanceState" class="state-panel" aria-live="polite">Loading governance queue...</div>
+          <div id="adminGovernanceList" class="card hidden" aria-live="polite"></div>
+          <div class="section-head dashboard-head"><div><span class="eyebrow">Customer account workflow</span><h2>License reactivation review</h2></div><div class="form-actions"><label class="inline-date" for="adminReactivationStatusFilter">Filter <select id="adminReactivationStatusFilter"><option value="pending" selected>Pending only</option><option value="all">All requests</option><option value="approved">Approved</option><option value="completed">Completed</option><option value="expired">Expired</option><option value="rejected">Rejected</option></select></label><button id="adminReactivationRefresh" class="secondary" type="button">Refresh requests</button></div></div>
+          <p class="muted">Before approval, call the customer's registered phone — or use <strong>Admin Override</strong> for immediate release and reactivation of any pending, expired, or suspended request.</p>
           <div class="admin-support-workspace">
             <div class="admin-support-list-panel">
               <div id="adminReactivationState" class="state-panel" aria-live="polite">Loading reactivation requests...</div>
               <div id="adminReactivationList" class="admin-support-list hidden" role="list"></div>
             </div>
-            <div id="adminReactivationDetail" class="card state-panel" aria-live="polite">Select a pending request to review.</div>
+            <div id="adminReactivationDetail" class="card state-panel" aria-live="polite">Select a request to review or override.</div>
           </div>
           <div class="section-head dashboard-head"><div><span class="eyebrow">Lifecycle &amp; audit</span><h2>Registration &amp; activation monitor</h2></div><p class="muted">Customer details are restricted to super admins and audited when inspected.</p></div>
           <div id="adminRegistrationMetrics" class="admin-registration-metrics" aria-live="polite"></div>

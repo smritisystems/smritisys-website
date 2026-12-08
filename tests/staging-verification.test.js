@@ -4616,4 +4616,136 @@ test("Phase 4 through 10 staging verification on seeded dataset", async (t) => {
     assert.equal(resolved.data.status, "ACTIVE");
     assert.equal(d1.raw.prepare("SELECT status, suspension_reason_code FROM licenses WHERE id = 101").get().status, "ACTIVE");
   });
+
+  await t.test("32. Admin full override: release & unblock, expired reactivation bypass, limit override, and direct hardware signed artifact", async () => {
+    const d1 = createD1Mock();
+    const adminToken = "gov-admin-token-32";
+    const customerToken = "gov-customer-token-32";
+    const staffToken = "gov-staff-token-32";
+
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'customer', 101, 101, datetime('now', '+1 day'))").bind(customerToken).run();
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'user', 201, 201, datetime('now', '+1 day'))").bind(adminToken).run();
+    d1.raw.prepare("INSERT INTO users (id, email, password_hash, name, role, status) VALUES (202, 'reviewer.staff32@smritisys.com', 'pbkdf2$1$aa$bb', 'Reviewer Staff', 'staff', 'active')").run();
+    d1.raw.prepare("INSERT INTO people (id, email, name, source_type, source_id, status) VALUES (202, 'reviewer.staff32@smritisys.com', 'Reviewer Staff', 'user', 202, 'active')").run();
+    d1.raw.prepare("INSERT INTO organization_members (organization_id, account_type, account_id, member_role, status) VALUES (201, 'user', 202, 'staff', 'active')").run();
+    d1.prepare("INSERT INTO sessions (token, account_type, account_id, organization_id, expires_at) VALUES (?, 'user', 202, 201, datetime('now', '+1 day'))").bind(staffToken).run();
+
+    const custRow = d1.raw.prepare(
+      `SELECT l.customer_id, l.organization_id, p.slug AS product_code,
+              COALESCE((SELECT e.value_text FROM license_entitlements e WHERE e.license_id = l.id AND e.entitlement_key = 'company.binding'), 'COMP-001') AS company_binding
+       FROM licenses l JOIN products p ON p.id = l.product_id WHERE l.id = 101`
+    ).get();
+    const personRow = d1.raw.prepare("SELECT id FROM people WHERE source_type = 'customer' AND source_id = ?").get(custRow.customer_id);
+    const { refreshPublicKey: oldPubKey } = await createLicenseSignerBindings("old-hw-key");
+    d1.raw.prepare(
+      `INSERT INTO license_activations (license_id, installation_id, activation_identifier, refresh_public_key, status)
+       VALUES (101, 'PRATHAM-1111-1111-1111-1111', 'a0000000-0000-4000-8000-000000000001', ?, 'active')`
+    ).run(oldPubKey);
+
+    // Seed suspended license 101 with cooldown + high risk_score + an expired reactivation request
+    d1.raw.prepare(
+      `UPDATE licenses
+       SET status = 'SUSPENDED', suspension_reason_code = 'EXCESSIVE_HARDWARE_CHURN_7D',
+           seats = 1, risk_score = 95, last_self_service_transfer_at = datetime('now')
+       WHERE id = 101`
+    ).run();
+    const expiredReqId = "d4444444-4444-4444-8444-444444444444";
+    const newHw = "PRATHAM-9999-8888-7777-6666";
+    const newActId = "e5555555-5555-4555-8555-555555555555";
+    const { refreshPublicKey: reqPubKey, bindings: reqBindings } = await createLicenseSignerBindings("admin-override-key");
+    d1.raw.prepare(
+      `INSERT INTO license_reactivation_requests
+         (request_id, license_id, customer_id, organization_id, requester_person_id,
+          product_code, company_binding, installation_id, activation_identifier,
+          refresh_public_key, status, expires_at)
+       VALUES (?, 101, ?, ?, ?, ?, ?, ?, ?, ?, 'expired', datetime('now', '-2 days'))`
+    ).run(expiredReqId, custRow.customer_id, custRow.organization_id, personRow.id, custRow.product_code, custRow.company_binding, newHw, newActId, reqPubKey);
+
+    // Admin list filter ?status=all sees expired request
+    const allReqs = await callApi(d1, "admin/license-reactivations?status=all", { token: adminToken });
+    assert.equal(allReqs.status, 200);
+    assert.ok(allReqs.data.requests.some((r) => r.request_id === expiredReqId && r.status === "expired"));
+
+    // Staff cannot use admin_override or admin/licenses/:id/override
+    const staffDenyReactivate = await callApi(d1, `admin/license-reactivations/${expiredReqId}`, {
+      method: "POST",
+      token: staffToken,
+      body: { decision: "approve", admin_override: true, reason: "Staff attempt at override approval" },
+    });
+    assert.equal(staffDenyReactivate.status, 403);
+    const staffDenyOverride = await callApi(d1, "admin/licenses/101/override", {
+      method: "POST",
+      token: staffToken,
+      body: { override_action: "release_and_unblock", reason: "Staff attempt at direct override" },
+    });
+    assert.equal(staffDenyOverride.status, 403);
+
+    // Super admin uses admin_override=true to approve expired request even while license is suspended, cooldown active, and seat full
+    const adminApprove = await callApi(d1, `admin/license-reactivations/${expiredReqId}`, {
+      method: "POST",
+      token: adminToken,
+      body: {
+        decision: "approve",
+        admin_override: true,
+        phone_confirmed: false,
+        reason: "Admin override approval for motherboard replacement ticket",
+      },
+    });
+    assert.equal(adminApprove.status, 200, `adminApprove failed: ${JSON.stringify(adminApprove.data)}`);
+    assert.equal(adminApprove.data.status, "approved");
+
+    // Customer activates using that newly admin-approved request without hitting churn or cooldown blocks
+    const custActivate = await callApi(d1, "license/activate", {
+      method: "POST",
+      token: customerToken,
+      body: { reactivation_request_id: expiredReqId },
+      bindings: reqBindings,
+    });
+    assert.equal(custActivate.status, 201);
+
+    // Super admin updates seats & offline validity days cleanly
+    const limitsRes = await callApi(d1, "admin/licenses/101/override", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        override_action: "update_limits",
+        seats: 2,
+        offline_validity_days: 30,
+        clear_cooldown: true,
+        reset_risk: true,
+        reason: "Admin increased campus seats to 2 and extended offline lease to 30 days",
+      },
+    });
+    assert.equal(limitsRes.status, 200);
+    assert.equal(d1.raw.prepare("SELECT seats, offline_validity_days FROM licenses WHERE id = 101").get().seats, 2);
+
+    // Super admin issues a direct hardware activation + downloadable signed artifact
+    const directHwRes = await callApi(d1, "admin/licenses/101/override", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        override_action: "approve_hardware_activation",
+        installation_id: "PRATHAM-AAAA-BBBB-CCCC-DDDD",
+        release_existing: true,
+        reason: "Direct hardware authorization from admin portal for new server",
+      },
+      bindings: reqBindings,
+    });
+    assert.equal(directHwRes.status, 200);
+    assert.ok(directHwRes.data.artifact?.document_id);
+    assert.ok(directHwRes.data.artifact?.signature);
+
+    // Super admin runs 1-click release_and_unblock on all active slots
+    const releaseRes = await callApi(d1, "admin/licenses/101/override", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        override_action: "release_and_unblock",
+        reason: "Admin released all active installations to allow customer self-reactivation",
+      },
+    });
+    assert.equal(releaseRes.status, 200);
+    assert.equal(releaseRes.data.license.activation_count, 0);
+    assert.equal(releaseRes.data.license.status, "ACTIVE");
+  });
 });

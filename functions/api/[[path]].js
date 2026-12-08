@@ -2309,7 +2309,7 @@ async function activateLicense(request, env, origin) {
     reactivationRequest = await env.DB.prepare(
       `SELECT request_id, license_id, customer_id, product_code, company_binding,
               installation_id, activation_identifier, refresh_public_key, status,
-              decision_reason, expires_at, expires_at > datetime('now') AS is_live
+              decision_reason, cooldown_override, expires_at, expires_at > datetime('now') AS is_live
        FROM license_reactivation_requests
        WHERE request_id = ? AND customer_id = ?`
     ).bind(reactivationRequestId, reactivationSession.account_id).first();
@@ -2557,21 +2557,35 @@ async function activateLicense(request, env, origin) {
     return json({ ok: false, error: "License is not registered for this company" }, 404, origin);
   }
 
-  // Hardware churn check: if >= HARDWARE_CHURN_LIMIT_7D distinct non-surrendered hardware IDs activated in 7d, auto-suspend
+  // Hardware churn check: if >= HARDWARE_CHURN_LIMIT_7D distinct non-surrendered hardware IDs activated in 7d (since latest admin override), auto-suspend
   const seatsTotal = Number(license.seats || 1);
   const bypassChurnForExplicitApprovedTransfer = usesAccountReactivation &&
     !String(reactivationRequest?.decision_reason || "").includes("[PROVISIONAL_7D]") &&
-    (String(reactivationRequest?.decision_reason || "").includes("self-service") ||
+    (Number(reactivationRequest?.cooldown_override || 0) === 1 ||
+     String(reactivationRequest?.decision_reason || "").includes("[ADMIN_OVERRIDE]") ||
+     String(reactivationRequest?.decision_reason || "").includes("self-service") ||
      String(reactivationRequest?.decision_reason || "").includes("same installation_id") ||
      String(reactivationRequest?.decision_reason || "").includes("emergency device replacement"));
   if (!existing && !emailSameHardware && !bypassChurnForExplicitApprovedTransfer) {
+    const adminOverrideRow = await env.DB.prepare(
+      `SELECT MAX(created_at) AS overridden_at FROM license_events
+       WHERE license_id = ? AND event_type = 'ADMIN_LICENSE_OVERRIDE'`
+    ).bind(license.id).first();
     const churnRow = await env.DB.prepare(
       `SELECT COUNT(DISTINCT installation_id) AS distinct_hw
        FROM license_activations
        WHERE license_id = ?
          AND installation_id != ?
-         AND activated_at >= datetime('now', '-7 days')`
-    ).bind(license.id, installationId).first();
+         AND activated_at >= CASE
+           WHEN ? IS NOT NULL AND ? > datetime('now', '-7 days') THEN ?
+           ELSE datetime('now', '-7 days')
+         END`
+    ).bind(
+      license.id, installationId,
+      adminOverrideRow?.overridden_at || null,
+      adminOverrideRow?.overridden_at || null,
+      adminOverrideRow?.overridden_at || null,
+    ).first();
     const churnLimit = Math.max(HARDWARE_CHURN_LIMIT_7D, seatsTotal * 2 + 2);
     if (Number(churnRow?.distinct_hw || 0) + 1 >= churnLimit) {
       const churnReason = `Suspended automatically: ${Number(churnRow?.distinct_hw || 0) + 1} distinct hardware installations attempted within 7 days (limit ${churnLimit - 1}).`;
@@ -3640,9 +3654,22 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
   if (!session) return json({ ok: false, error: "License reactivation review access required" }, 403, origin);
 
   if (request.method === "GET" && !requestId) {
-    const { results } = await env.DB.prepare(
-      `SELECT r.request_id, r.license_id, r.status, r.created_at, r.expires_at,
-              r.installation_id, r.product_code, l.serial_number, p.name AS product_name,
+    const url = new URL(request.url);
+    const statusFilter = (url.searchParams.get("status") || "pending").trim().toLowerCase();
+    const validStatuses = ["pending", "approved", "rejected", "completed", "expired", "all"];
+    if (!validStatuses.includes(statusFilter)) {
+      return json({ ok: false, error: "Invalid reactivation status filter" }, 400, origin);
+    }
+    const whereClause = statusFilter === "pending"
+      ? "WHERE r.status = 'pending' AND r.expires_at > datetime('now')"
+      : statusFilter === "all"
+        ? "WHERE 1 = 1"
+        : "WHERE r.status = ?";
+    const stmt = env.DB.prepare(
+      `SELECT r.request_id, r.license_id, r.status, r.decision_reason, r.cooldown_override,
+              r.created_at, r.expires_at, r.reviewed_at, r.completed_at,
+              r.installation_id, r.product_code, l.serial_number, l.status AS license_status,
+              l.risk_score, p.name AS product_name,
               r.surrender_confirmed, r.surrendered_activation_id,
               c.name AS customer_name, c.email AS customer_email, c.phone AS customer_phone,
               l.seats,
@@ -3652,10 +3679,13 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
        JOIN licenses l ON l.id = r.license_id
        JOIN products p ON p.id = l.product_id
        JOIN customers c ON c.id = r.customer_id
-       WHERE r.status = 'pending' AND r.expires_at > datetime('now')
-       ORDER BY r.created_at ASC LIMIT 100`
-    ).all();
-    return json({ ok: true, requests: results || [] }, 200, origin, { "Cache-Control": "no-store" });
+       ${whereClause}
+       ORDER BY CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END, r.created_at DESC LIMIT 100`
+    );
+    const { results } = statusFilter !== "pending" && statusFilter !== "all"
+      ? await stmt.bind(statusFilter).all()
+      : await stmt.all();
+    return json({ ok: true, requests: results || [], status_filter: statusFilter }, 200, origin, { "Cache-Control": "no-store" });
   }
 
   if (request.method === "GET" && requestId) {
@@ -3724,6 +3754,14 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
     : numericId(body.replaced_activation_id);
   const phoneConfirmed = body?.phone_confirmed === true;
   const cooldownOverride = body?.cooldown_override === true;
+  const adminOverride = body?.admin_override === true;
+  const overrideExpiryDate = body?.override_expiry_date ? boundedString(body.override_expiry_date, 10) : null;
+  if (overrideExpiryDate && !isValidDateOnly(overrideExpiryDate)) {
+    return json({ ok: false, error: "Invalid override expiry date format (YYYY-MM-DD required)" }, 400, origin);
+  }
+  if (adminOverride && !["super_admin", "admin"].includes(session.member_role)) {
+    return json({ ok: false, error: "Admin override requires Admin or Super Admin role" }, 403, origin);
+  }
   if (!["approve", "reject"].includes(decision) || !reason || reason.length < 10 ||
       (body?.replaced_activation_id != null && !replacedActivationId)) {
     return json({ ok: false, error: "A decision and an audit reason of at least 10 characters are required" }, 400, origin);
@@ -3747,15 +3785,21 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
      WHERE r.request_id = ?`
   ).bind(requestId).first();
   if (!record) return json({ ok: false, error: "Reactivation request not found" }, 404, origin);
-  const effectiveCooldownOverride = cooldownOverride === true;
-  if (record.status !== "pending") {
-    return json({ ok: false, error: "Only pending reactivation requests can be reviewed" }, 409, origin);
-  }
-  if (!record.request_is_live) {
-    await env.DB.prepare(
-      "UPDATE license_reactivation_requests SET status = 'expired' WHERE request_id = ? AND status = 'pending'"
-    ).bind(requestId).run();
-    return json({ ok: false, error: "This reactivation request has expired" }, 410, origin);
+  const effectiveCooldownOverride = adminOverride || cooldownOverride === true;
+  if (adminOverride && decision === "approve") {
+    if (record.status === "completed") {
+      return json({ ok: false, error: "This reactivation request is already completed" }, 409, origin);
+    }
+  } else {
+    if (record.status !== "pending") {
+      return json({ ok: false, error: "Only pending reactivation requests can be reviewed" }, 409, origin);
+    }
+    if (!record.request_is_live) {
+      await env.DB.prepare(
+        "UPDATE license_reactivation_requests SET status = 'expired' WHERE request_id = ? AND status = 'pending'"
+      ).bind(requestId).run();
+      return json({ ok: false, error: "This reactivation request has expired" }, 410, origin);
+    }
   }
 
   if (decision === "reject") {
@@ -3792,80 +3836,122 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
     }, 200, origin);
   }
 
-  if (!phoneConfirmed) {
-    return json({ ok: false, error: "Confirm that support called the registered phone before approving" }, 400, origin);
-  }
-  if (!boundedString(record.customer_phone, 40)) {
-    return json({ ok: false, error: "A registered customer phone number is required for phone-confirmed approval" }, 409, origin);
-  }
-  if (record.license_status !== "ACTIVE" || !record.license_is_live) {
-    return json({ ok: false, error: "Only an active, in-date license can be reactivated" }, 409, origin);
-  }
-  const cooldown = await env.DB.prepare(
-    `SELECT datetime(last_self_service_transfer_at, '+30 days') AS transfer_available_at
-     FROM licenses
-     WHERE id = ? AND last_self_service_transfer_at IS NOT NULL
-       AND julianday(last_self_service_transfer_at) > julianday('now', '-30 days')`
-  ).bind(record.license_id).first();
-  if (effectiveCooldownOverride && !cooldown) {
-    return json({ ok: false, error: "There is no active device transfer cooldown to override" }, 400, origin);
-  }
-  if (cooldown && !effectiveCooldownOverride) {
-    return json({
-      ok: false,
-      error: "A device transfer cooldown is active. Confirm the exception before approving.",
-      transfer_available_at: cooldown.transfer_available_at,
-    }, 409, origin);
+  if (!adminOverride) {
+    if (!phoneConfirmed) {
+      return json({ ok: false, error: "Confirm that support called the registered phone before approving" }, 400, origin);
+    }
+    if (!boundedString(record.customer_phone, 40)) {
+      return json({ ok: false, error: "A registered customer phone number is required for phone-confirmed approval" }, 409, origin);
+    }
+    if (record.license_status !== "ACTIVE" || !record.license_is_live) {
+      return json({ ok: false, error: "Only an active, in-date license can be reactivated" }, 409, origin);
+    }
+    const cooldown = await env.DB.prepare(
+      `SELECT datetime(last_self_service_transfer_at, '+30 days') AS transfer_available_at
+       FROM licenses
+       WHERE id = ? AND last_self_service_transfer_at IS NOT NULL
+         AND julianday(last_self_service_transfer_at) > julianday('now', '-30 days')`
+    ).bind(record.license_id).first();
+    if (effectiveCooldownOverride && !cooldown) {
+      return json({ ok: false, error: "There is no active device transfer cooldown to override" }, 400, origin);
+    }
+    if (cooldown && !effectiveCooldownOverride) {
+      return json({
+        ok: false,
+        error: "A device transfer cooldown is active. Confirm the exception before approving.",
+        transfer_available_at: cooldown.transfer_available_at,
+      }, 409, origin);
+    }
   }
   const activeCountRow = await env.DB.prepare(
     "SELECT COUNT(*) AS count FROM license_activations WHERE license_id = ? AND status = 'active'"
   ).bind(record.license_id).first();
   const activeCount = Number(activeCountRow?.count || 0);
   const seatLimit = Number(record.seats || 1);
-  if (activeCount >= seatLimit && !replacedActivationId) {
-    return json({ ok: false, error: "Select an active installation to replace before approving" }, 409, origin);
+  let effectiveReplacedId = replacedActivationId;
+  let releaseAllOnOverride = false;
+  if (!effectiveReplacedId && activeCount >= seatLimit) {
+    if (!adminOverride) {
+      return json({ ok: false, error: "Select an active installation to replace before approving" }, 409, origin);
+    }
+    const autoPick = await env.DB.prepare(
+      `SELECT id FROM license_activations
+       WHERE license_id = ? AND status = 'active' AND activation_identifier != ?
+       ORDER BY last_seen_at ASC, id ASC LIMIT 1`
+    ).bind(record.license_id, record.activation_identifier).first();
+    effectiveReplacedId = autoPick?.id || null;
+    releaseAllOnOverride = true;
   }
   let replacement = null;
-  if (replacedActivationId) {
+  if (effectiveReplacedId) {
     replacement = await env.DB.prepare(
       `SELECT id, activation_identifier, installation_id
        FROM license_activations
        WHERE id = ? AND license_id = ? AND status = 'active'`
-    ).bind(replacedActivationId, record.license_id).first();
+    ).bind(effectiveReplacedId, record.license_id).first();
     if (!replacement || replacement.activation_identifier === record.activation_identifier) {
       return json({ ok: false, error: "Select a different active installation belonging to this license" }, 409, origin);
     }
   }
 
   const updateStatements = [];
+  if (adminOverride) {
+    updateStatements.push(env.DB.prepare(
+      `UPDATE licenses
+       SET status = 'ACTIVE',
+           starts_at = CASE WHEN date(starts_at) > date('now') THEN date('now') ELSE starts_at END,
+           expires_at = COALESCE(?, expires_at),
+           suspension_reason_code = NULL,
+           suspension_reason = NULL,
+           suspended_by = NULL,
+           suspended_at = NULL,
+           risk_score = 0,
+           last_self_service_transfer_at = NULL,
+           last_self_service_transfer_id = NULL
+       WHERE id = ?`
+    ).bind(overrideExpiryDate, record.license_id));
+  }
   if (replacement) {
     updateStatements.push(env.DB.prepare(
       `UPDATE license_activations
-       SET status = 'revoked', deactivated_at = datetime('now')
-       WHERE id = ? AND license_id = ? AND status = 'active'
+       SET status = 'revoked',
+           review_status = CASE WHEN ? = 1 THEN 'auto_surrendered' ELSE review_status END,
+           decision_reason = CASE WHEN ? = 1 THEN ? ELSE decision_reason END,
+           deactivated_at = datetime('now')
+       WHERE license_id = ? AND status = 'active'
+         AND (? = 1 OR id = ?)
+         AND activation_identifier != ?
          AND EXISTS (
            SELECT 1 FROM license_reactivation_requests
-           WHERE request_id = ? AND status = 'pending' AND expires_at > datetime('now')
+           WHERE request_id = ? AND (? = 1 OR (status = 'pending' AND expires_at > datetime('now')))
          )
          AND EXISTS (
            SELECT 1 FROM licenses
            WHERE id = ? AND status = 'ACTIVE' AND date(starts_at) <= date('now')
-             AND (expires_at IS NULL OR date(expires_at) >= date('now'))
+             AND (? = 1 OR expires_at IS NULL OR date(expires_at) >= date('now'))
              AND (? = 1 OR last_self_service_transfer_at IS NULL
                OR julianday(last_self_service_transfer_at) <= julianday('now', '-30 days'))
          )`
-    ).bind(replacement.id, record.license_id, requestId, record.license_id, effectiveCooldownOverride ? 1 : 0));
+    ).bind(
+      adminOverride ? 1 : 0, adminOverride ? 1 : 0, reason,
+      record.license_id, releaseAllOnOverride ? 1 : 0, replacement.id, record.activation_identifier,
+      requestId, adminOverride ? 1 : 0,
+      record.license_id, adminOverride ? 1 : 0, effectiveCooldownOverride ? 1 : 0,
+    ));
   }
   updateStatements.push(env.DB.prepare(
     `UPDATE license_reactivation_requests
      SET status = 'approved', replaced_activation_id = ?, decision_reason = ?,
-         reviewed_by_person_id = ?, phone_confirmed_at = datetime('now'),
-         cooldown_override = ?, reviewed_at = datetime('now')
-     WHERE request_id = ? AND status = 'pending' AND expires_at > datetime('now')
+         reviewed_by_person_id = ?, phone_confirmed_at = CASE WHEN ? = 1 THEN datetime('now') ELSE phone_confirmed_at END,
+         cooldown_override = ?, reviewed_at = datetime('now'),
+         expires_at = CASE WHEN ? = 1 THEN datetime('now', '+7 days') ELSE expires_at END
+     WHERE request_id = ?
+       AND ((? = 1 AND status IN ('pending', 'expired', 'rejected', 'approved'))
+            OR (status = 'pending' AND expires_at > datetime('now')))
        AND EXISTS (
          SELECT 1 FROM licenses
          WHERE id = ? AND status = 'ACTIVE' AND date(starts_at) <= date('now')
-           AND (expires_at IS NULL OR date(expires_at) >= date('now'))
+           AND (? = 1 OR expires_at IS NULL OR date(expires_at) >= date('now'))
        )
        AND (? = 1 OR NOT EXISTS (
          SELECT 1 FROM licenses
@@ -3876,23 +3962,27 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
          SELECT 1 FROM license_activations
          WHERE id = ? AND license_id = ? AND status = 'revoked'
        ))
-       AND (SELECT COUNT(*) FROM license_activations
-            WHERE license_id = ? AND status = 'active') < ?`
+       AND ((SELECT COUNT(*) FROM license_activations
+             WHERE license_id = ? AND status = 'active') < ?)`
   ).bind(
-    replacement ? replacement.id : null, reason, session.person_id,
-    effectiveCooldownOverride ? 1 : 0, requestId, record.license_id, effectiveCooldownOverride ? 1 : 0,
+    replacement ? replacement.id : null, reason, session.person_id, phoneConfirmed ? 1 : 0,
+    effectiveCooldownOverride ? 1 : 0, adminOverride ? 1 : 0, requestId, adminOverride ? 1 : 0,
+    record.license_id, adminOverride ? 1 : 0, effectiveCooldownOverride ? 1 : 0,
     record.license_id, replacement ? replacement.id : null,
     replacement ? replacement.id : null, record.license_id, record.license_id, seatLimit,
   ));
   const updateResults = await env.DB.batch(updateStatements);
-  if ((replacement && Number(updateResults?.[0]?.meta?.changes || 0) !== 1) ||
-      Number(updateResults?.[updateStatements.length - 1]?.meta?.changes || 0) !== 1) {
+  const replacementChanges = Number(updateResults?.[adminOverride ? 1 : 0]?.meta?.changes || 0);
+  const replacementChangeOk = !replacement || (releaseAllOnOverride ? replacementChanges >= 1 : replacementChanges === 1);
+  const requestChangeOk = Number(updateResults?.[updateStatements.length - 1]?.meta?.changes || 0) === 1;
+  if (!replacementChangeOk || !requestChangeOk) {
     return json({ ok: false, error: "The request or seat availability changed; refresh the queue and review again" }, 409, origin);
   }
   await writeAudit(env, request, session, "ADMIN_LICENSE_REACTIVATION_APPROVED",
     "license_reactivation_request", requestId, null, {
       reason,
-      phone_confirmed: true,
+      phone_confirmed: phoneConfirmed,
+      admin_override: adminOverride,
       replaced_activation_id: replacement?.id || null,
       cooldown_override: effectiveCooldownOverride,
     });
@@ -3902,8 +3992,13 @@ async function handleAdminLicenseReactivationRequests(request, env, origin, requ
     session,
     "LICENSE_REACTIVATION_APPROVED",
     record.license_status,
-    record.license_status,
-    { request_id: requestId, replaced_activation_id: replacement?.id || null, cooldown_override: effectiveCooldownOverride },
+    "ACTIVE",
+    {
+      request_id: requestId,
+      replaced_activation_id: replacement?.id || null,
+      cooldown_override: effectiveCooldownOverride,
+      admin_override: adminOverride,
+    },
   );
   if (replacement) {
     await recordLicenseEvent(
@@ -4999,6 +5094,7 @@ async function handleLicenseActivations(request, env, licenseId) {
   if (access.error) return access.error;
   const { results } = await env.DB.prepare(
     `SELECT id, license_id, installation_id, activation_identifier, status,
+            review_status, provisional_expires_at, decision_reason,
             activated_at, last_seen_at, deactivated_at, metadata_json
      FROM license_activations WHERE license_id = ? ORDER BY activated_at DESC`
   ).bind(access.license.id).all();
@@ -5024,6 +5120,15 @@ async function revokeLicenseActivation(request, env, licenseId, activationId) {
   if (access.error) return access.error;
   const activationNumericId = numericId(activationId);
   if (!activationNumericId) return json({ ok: false, error: "A valid activation id is required" }, 400);
+  let body = {};
+  try {
+    body = (await request.json()) || {};
+  } catch {
+    body = {};
+  }
+  const clearCooldown = body?.clear_cooldown === true;
+  const resetRisk = body?.reset_risk === true || clearCooldown;
+  const releaseReason = boundedString(body?.reason, 500) || "Released by license administrator";
   const activation = await env.DB.prepare(
     `SELECT id, installation_id, activation_identifier, status
      FROM license_activations WHERE id = ? AND license_id = ?`
@@ -5031,16 +5136,46 @@ async function revokeLicenseActivation(request, env, licenseId, activationId) {
   if (!activation) return json({ ok: false, error: "Activation not found" }, 404);
   if (activation.status !== "active") return json({ ok: false, error: "Activation is already revoked" }, 409);
 
-  await env.DB.prepare(
-    `UPDATE license_activations SET status = 'revoked', deactivated_at = datetime('now')
-     WHERE id = ? AND license_id = ? AND status = 'active'`
-  ).bind(activationNumericId, access.license.id).run();
+  const stmts = [
+    env.DB.prepare(
+      `UPDATE license_activations
+       SET status = 'revoked',
+           review_status = CASE WHEN ? = 1 THEN 'auto_surrendered' ELSE review_status END,
+           decision_reason = CASE WHEN ? = 1 THEN ? ELSE decision_reason END,
+           reviewed_by_person_id = CASE WHEN ? = 1 THEN ? ELSE reviewed_by_person_id END,
+           reviewed_at = CASE WHEN ? = 1 THEN datetime('now') ELSE reviewed_at END,
+           deactivated_at = datetime('now')
+       WHERE id = ? AND license_id = ? AND status = 'active'`
+    ).bind(
+      clearCooldown ? 1 : 0, clearCooldown ? 1 : 0, releaseReason,
+      clearCooldown ? 1 : 0, access.principal.person_id || null, clearCooldown ? 1 : 0,
+      activationNumericId, access.license.id,
+    ),
+  ];
+  if (clearCooldown || resetRisk) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE licenses
+         SET last_self_service_transfer_at = CASE WHEN ? = 1 THEN NULL ELSE last_self_service_transfer_at END,
+             last_self_service_transfer_id = CASE WHEN ? = 1 THEN NULL ELSE last_self_service_transfer_id END,
+             risk_score = CASE WHEN ? = 1 THEN 0 ELSE risk_score END
+         WHERE id = ?`
+      ).bind(clearCooldown ? 1 : 0, clearCooldown ? 1 : 0, resetRisk ? 1 : 0, access.license.id),
+    );
+  }
+  await env.DB.batch(stmts);
   await recordLicenseEvent(env, access.license, access.principal, "ACTIVATION_REVOKED",
     access.license.status, access.license.status,
-    { activation_id: activationNumericId, installation_id: activation.installation_id });
+    {
+      activation_id: activationNumericId,
+      installation_id: activation.installation_id,
+      clear_cooldown: clearCooldown,
+      reset_risk: resetRisk,
+      reason: releaseReason,
+    });
   await writeAudit(env, request, access.principal, "ACTIVATION_REVOKED", "license_activation",
-    activationNumericId, { status: "active" }, { status: "revoked" });
-  return json({ ok: true, activation_id: activationNumericId, status: "revoked" });
+    activationNumericId, { status: "active" }, { status: "revoked", clear_cooldown: clearCooldown, reset_risk: resetRisk, reason: releaseReason });
+  return json({ ok: true, activation_id: activationNumericId, status: "revoked", cooldown_cleared: clearCooldown });
 }
 
 async function handleLicenseEvents(request, env, licenseId) {
@@ -5221,6 +5356,344 @@ async function handleLicenses(request, env, segments) {
   return json({ ok: false, error: "Unsupported license operation" }, 405);
 }
 
+async function handleAdminLicenseOverride(request, env, origin, licenseId) {
+  const session = await requireSuperAdmin(request, env);
+  if (!session) return json({ ok: false, error: "Super admin access required" }, 403, origin);
+
+  const id = numericId(licenseId);
+  if (!id) return json({ ok: false, error: "A valid license id is required" }, 400, origin);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "A valid JSON override payload is required" }, 400, origin);
+  }
+
+  const overrideAction = String(body?.override_action || "").trim();
+  const reason = boundedString(body?.reason, 500);
+  if (!["release_and_unblock", "force_activate", "update_limits", "approve_hardware_activation"].includes(overrideAction) ||
+      !reason || reason.length < 10) {
+    return json({
+      ok: false,
+      error: "Valid override_action (release_and_unblock, force_activate, update_limits, approve_hardware_activation) and an audit reason of at least 10 characters are required",
+    }, 400, origin);
+  }
+
+  const license = await env.DB.prepare(
+    `SELECT l.*, p.slug AS product_code, p.name AS product_name, p.billing_period,
+            le.edition_id, pe.code AS edition_code, pe.name AS edition_name
+     FROM licenses l
+     JOIN products p ON p.id = l.product_id
+     LEFT JOIN license_editions le ON le.license_id = l.id
+     LEFT JOIN product_editions pe ON pe.id = le.edition_id
+     WHERE l.id = ?`
+  ).bind(id).first();
+  if (!license) return json({ ok: false, error: "License not found" }, 404, origin);
+
+  if (overrideAction === "release_and_unblock") {
+    const requestedIds = Array.isArray(body?.activation_ids)
+      ? body.activation_ids.map((v) => numericId(v)).filter(Boolean)
+      : [];
+    const { results: activeRows } = await env.DB.prepare(
+      "SELECT id, installation_id FROM license_activations WHERE license_id = ? AND status = 'active'"
+    ).bind(id).all();
+    const targetIds = requestedIds.length
+      ? (activeRows || []).filter((r) => requestedIds.includes(Number(r.id))).map((r) => Number(r.id))
+      : (activeRows || []).map((r) => Number(r.id));
+
+    const stmts = [];
+    for (const actId of targetIds) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE license_activations
+           SET status = 'revoked',
+               review_status = 'auto_surrendered',
+               decision_reason = ?,
+               reviewed_by_person_id = ?,
+               reviewed_at = datetime('now'),
+               deactivated_at = datetime('now')
+           WHERE id = ? AND license_id = ? AND status = 'active'`
+        ).bind(`[ADMIN_OVERRIDE] ${reason}`, session.person_id, actId, id),
+      );
+    }
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'ACTIVE',
+             suspension_reason_code = NULL,
+             suspension_reason = NULL,
+             suspended_by = NULL,
+             suspended_at = NULL,
+             risk_score = 0,
+             last_self_service_transfer_at = NULL,
+             last_self_service_transfer_id = NULL
+         WHERE id = ?`
+      ).bind(id),
+    );
+    await env.DB.batch(stmts);
+    await recordLicenseEvent(env, license, session, "ADMIN_LICENSE_OVERRIDE", license.status, "ACTIVE", {
+      override_action: "release_and_unblock",
+      released_activation_ids: targetIds,
+      cooldown_cleared: true,
+      risk_reset: true,
+      reason,
+    });
+    await writeAudit(env, request, session, "ADMIN_LICENSE_RELEASE_AND_UNBLOCK", "license", id,
+      { status: license.status, risk_score: license.risk_score },
+      { status: "ACTIVE", released_activation_ids: targetIds, risk_score: 0, reason });
+    const updated = await getLicenseRecord(env, id);
+    return json({
+      ok: true,
+      override_action: "release_and_unblock",
+      released_count: targetIds.length,
+      license: licenseResponse(updated),
+    }, 200, origin);
+  }
+
+  if (overrideAction === "force_activate") {
+    const expiryDate = body?.expiry_date ? boundedString(body.expiry_date, 10) : null;
+    if (expiryDate && !isValidDateOnly(expiryDate)) {
+      return json({ ok: false, error: "Invalid expiry_date (YYYY-MM-DD required)" }, 400, origin);
+    }
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE licenses
+         SET status = 'ACTIVE',
+             starts_at = CASE WHEN date(starts_at) > date('now') THEN date('now') ELSE starts_at END,
+             expires_at = COALESCE(?, expires_at),
+             suspension_reason_code = NULL,
+             suspension_reason = NULL,
+             suspended_by = NULL,
+             suspended_at = NULL,
+             risk_score = 0,
+             last_self_service_transfer_at = NULL,
+             last_self_service_transfer_id = NULL
+         WHERE id = ?`
+      ).bind(expiryDate, id),
+      env.DB.prepare(
+        `UPDATE license_activations
+         SET review_status = 'cleared',
+             reviewed_by_person_id = ?,
+             reviewed_at = datetime('now'),
+             decision_reason = ?
+         WHERE license_id = ? AND status = 'active'`
+      ).bind(session.person_id, `[ADMIN_OVERRIDE] ${reason}`, id),
+    ]);
+    await recordLicenseEvent(env, license, session, "ADMIN_LICENSE_OVERRIDE", license.status, "ACTIVE", {
+      override_action: "force_activate",
+      expiry_date: expiryDate || license.expires_at,
+      reason,
+    });
+    await writeAudit(env, request, session, "ADMIN_LICENSE_FORCE_ACTIVATE", "license", id,
+      { status: license.status, expires_at: license.expires_at },
+      { status: "ACTIVE", expires_at: expiryDate || license.expires_at, reason });
+    const updated = await getLicenseRecord(env, id);
+    return json({ ok: true, override_action: "force_activate", license: licenseResponse(updated) }, 200, origin);
+  }
+
+  if (overrideAction === "update_limits") {
+    const seats = body?.seats == null ? null : Number(body.seats);
+    const offlineDays = body?.offline_validity_days == null ? null : Number(body.offline_validity_days);
+    const startsAt = body?.start_date ? boundedString(body.start_date, 10) : null;
+    const clearExpiry = body?.clear_expiry === true;
+    const expiresAt = clearExpiry ? null : (body?.expiry_date ? boundedString(body.expiry_date, 10) : undefined);
+    const clearCooldown = body?.clear_cooldown !== false;
+    const resetRisk = body?.reset_risk !== false;
+    const forceStatus = body?.force_status ? String(body.force_status).toUpperCase() : null;
+
+    if (seats !== null && (!Number.isInteger(seats) || seats < 1 || seats > 10000)) {
+      return json({ ok: false, error: "Seats must be an integer between 1 and 10000" }, 400, origin);
+    }
+    if (offlineDays !== null && (!Number.isInteger(offlineDays) || offlineDays < 1 || offlineDays > 365)) {
+      return json({ ok: false, error: "Offline validity days must be between 1 and 365" }, 400, origin);
+    }
+    if (startsAt && !isValidDateOnly(startsAt)) {
+      return json({ ok: false, error: "Invalid start_date (YYYY-MM-DD required)" }, 400, origin);
+    }
+    if (typeof expiresAt === "string" && !isValidDateOnly(expiresAt)) {
+      return json({ ok: false, error: "Invalid expiry_date (YYYY-MM-DD required)" }, 400, origin);
+    }
+    if (forceStatus && !LICENSE_STATUSES.includes(forceStatus)) {
+      return json({ ok: false, error: "Invalid force_status value" }, 400, origin);
+    }
+    const nextStart = startsAt || license.starts_at;
+    const nextExpiry = clearExpiry ? null : (expiresAt !== undefined ? expiresAt : license.expires_at);
+    if (nextStart && nextExpiry && nextExpiry < nextStart) {
+      return json({ ok: false, error: "Expiry date must not precede start date" }, 400, origin);
+    }
+
+    const nextStatus = forceStatus || license.status;
+    await env.DB.prepare(
+      `UPDATE licenses
+       SET seats = COALESCE(?, seats),
+           offline_validity_days = COALESCE(?, offline_validity_days),
+           starts_at = ?,
+           expires_at = ?,
+           status = ?,
+           suspension_reason_code = CASE WHEN ? = 'ACTIVE' THEN NULL ELSE suspension_reason_code END,
+           suspension_reason = CASE WHEN ? = 'ACTIVE' THEN NULL ELSE suspension_reason END,
+           suspended_by = CASE WHEN ? = 'ACTIVE' THEN NULL ELSE suspended_by END,
+           suspended_at = CASE WHEN ? = 'ACTIVE' THEN NULL ELSE suspended_at END,
+           risk_score = CASE WHEN ? = 1 THEN 0 ELSE risk_score END,
+           last_self_service_transfer_at = CASE WHEN ? = 1 THEN NULL ELSE last_self_service_transfer_at END,
+           last_self_service_transfer_id = CASE WHEN ? = 1 THEN NULL ELSE last_self_service_transfer_id END
+       WHERE id = ?`
+    ).bind(
+      seats, offlineDays, nextStart, nextExpiry, nextStatus,
+      nextStatus, nextStatus, nextStatus, nextStatus,
+      resetRisk ? 1 : 0, clearCooldown ? 1 : 0, clearCooldown ? 1 : 0, id,
+    ).run();
+
+    await recordLicenseEvent(env, license, session, "ADMIN_LICENSE_OVERRIDE", license.status, nextStatus, {
+      override_action: "update_limits",
+      seats: seats ?? license.seats,
+      offline_validity_days: offlineDays ?? license.offline_validity_days,
+      starts_at: nextStart,
+      expires_at: nextExpiry,
+      clear_cooldown: clearCooldown,
+      reset_risk: resetRisk,
+      reason,
+    });
+    await writeAudit(env, request, session, "ADMIN_LICENSE_LIMITS_OVERRIDE", "license", id,
+      { seats: license.seats, offline_validity_days: license.offline_validity_days, starts_at: license.starts_at, expires_at: license.expires_at, status: license.status },
+      { seats: seats ?? license.seats, offline_validity_days: offlineDays ?? license.offline_validity_days, starts_at: nextStart, expires_at: nextExpiry, status: nextStatus, reason });
+    const updated = await getLicenseRecord(env, id);
+    return json({ ok: true, override_action: "update_limits", license: licenseResponse(updated) }, 200, origin);
+  }
+
+  // approve_hardware_activation: pre-approve & issue signed Ed25519 artifact directly for a target hardware installation
+  const installationId = boundedString(body?.installation_id, 36);
+  const rawActId = body?.activation_identifier ? boundedString(body.activation_identifier, 36) : null;
+  const activationIdentifier = rawActId || crypto.randomUUID();
+  const releaseExisting = body?.release_existing !== false;
+  if (!installationId || !isValidInstallationId(installationId)) {
+    return json({ ok: false, error: "A valid installation_id (PRATHAM-... or UUID) is required" }, 400, origin);
+  }
+  if (!UUID_PATTERN.test(activationIdentifier)) {
+    return json({ ok: false, error: "activation_identifier must be a valid UUID" }, 400, origin);
+  }
+
+  const entitlementRows = await env.DB.prepare(
+    `SELECT entitlement_key, value_type, value_text, value_number
+     FROM license_entitlements WHERE license_id = ? ORDER BY entitlement_key`
+  ).bind(id).all();
+  const entitlements = Object.fromEntries((entitlementRows.results || []).map((row) => {
+    const parsed = parseEntitlement(row);
+    return [parsed.key, parsed];
+  }));
+  const expectedCompanyBinding = entitlements["company.binding"]?.value || boundedString(body?.company_binding, 128);
+  if (!expectedCompanyBinding) {
+    return json({ ok: false, error: "License is missing company.binding entitlement" }, 409, origin);
+  }
+
+  const batch = [
+    env.DB.prepare(
+      `UPDATE licenses
+       SET status = 'ACTIVE',
+           starts_at = CASE WHEN date(starts_at) > date('now') THEN date('now') ELSE starts_at END,
+           suspension_reason_code = NULL,
+           suspension_reason = NULL,
+           suspended_by = NULL,
+           suspended_at = NULL,
+           risk_score = 0,
+           last_self_service_transfer_at = NULL,
+           last_self_service_transfer_id = NULL
+       WHERE id = ?`
+    ).bind(id),
+  ];
+  if (releaseExisting) {
+    batch.push(
+      env.DB.prepare(
+        `UPDATE license_activations
+         SET status = 'revoked',
+             review_status = 'auto_surrendered',
+             decision_reason = ?,
+             reviewed_by_person_id = ?,
+             reviewed_at = datetime('now'),
+             deactivated_at = datetime('now')
+         WHERE license_id = ? AND status = 'active' AND activation_identifier != ?`
+      ).bind(`[ADMIN_OVERRIDE] ${reason}`, session.person_id, id, activationIdentifier),
+    );
+  }
+  const metaJson = JSON.stringify({
+    source: "admin_direct_override",
+    company_binding: expectedCompanyBinding,
+    admin_person_id: session.person_id,
+    reason,
+  });
+  const refreshPubKey = boundedString(body?.refresh_public_key, 200) || null;
+  batch.push(
+    env.DB.prepare(
+      `INSERT INTO license_activations
+       (license_id, installation_id, activation_identifier, refresh_public_key, review_status, decision_reason, reviewed_by_person_id, reviewed_at, metadata_json)
+       VALUES (?, ?, ?, ?, 'cleared', ?, ?, datetime('now'), ?)
+       ON CONFLICT(license_id, activation_identifier) DO UPDATE SET
+         installation_id = excluded.installation_id,
+         status = 'active',
+         review_status = 'cleared',
+         decision_reason = excluded.decision_reason,
+         reviewed_by_person_id = excluded.reviewed_by_person_id,
+         reviewed_at = excluded.reviewed_at,
+         deactivated_at = NULL,
+         last_seen_at = datetime('now'),
+         refresh_public_key = COALESCE(excluded.refresh_public_key, license_activations.refresh_public_key)`
+    ).bind(id, installationId, activationIdentifier, refreshPubKey, `[ADMIN_OVERRIDE] ${reason}`, session.person_id, metaJson),
+  );
+  await env.DB.batch(batch);
+
+  const refreshedLicense = await env.DB.prepare(
+    `SELECT l.*, p.slug AS product_code, p.name AS product_name, p.billing_period,
+            le.edition_id, pe.code AS edition_code
+     FROM licenses l
+     JOIN products p ON p.id = l.product_id
+     LEFT JOIN license_editions le ON le.license_id = l.id
+     LEFT JOIN product_editions pe ON pe.id = le.edition_id
+     WHERE l.id = ?`
+  ).bind(id).first();
+
+  const signed = await buildSignedLicenseArtifact(
+    env, refreshedLicense, installationId, activationIdentifier, expectedCompanyBinding, entitlements, "ACTIVE",
+    { review_status: "cleared", decision_reason: `[ADMIN_OVERRIDE] ${reason}` },
+  );
+  if (signed.error) return json({ ok: false, error: signed.error }, signed.status, origin);
+
+  await env.DB.prepare(
+    `INSERT INTO license_artifacts
+     (document_id, license_id, installation_id, activation_identifier, key_id, algorithm, payload_base64url, signature_base64url, issued_at)
+     VALUES (?, ?, ?, ?, ?, 'Ed25519', ?, ?, ?)`
+  ).bind(signed.document_id, id, installationId, activationIdentifier, signed.key_id, signed.payload, signed.signature, signed.issued_at).run();
+
+  await recordLicenseEvent(env, license, session, "ADMIN_LICENSE_OVERRIDE", license.status, "ACTIVE", {
+    override_action: "approve_hardware_activation",
+    installation_id: installationId,
+    activation_identifier: activationIdentifier,
+    document_id: signed.document_id,
+    reason,
+  });
+  await writeAudit(env, request, session, "ADMIN_LICENSE_DIRECT_ACTIVATION", "license", id, null, {
+    installation_id: installationId,
+    activation_identifier: activationIdentifier,
+    document_id: signed.document_id,
+    reason,
+  });
+
+  return json({
+    ok: true,
+    override_action: "approve_hardware_activation",
+    serial_number: refreshedLicense.serial_number,
+    installation_id: installationId,
+    activation_identifier: activationIdentifier,
+    artifact: {
+      document_id: signed.document_id,
+      algorithm: "Ed25519",
+      key_id: signed.key_id,
+      payload: signed.payload,
+      signature: signed.signature,
+    },
+  }, 200, origin);
+}
+
 async function handleAdminUsers(request, env) {
   const session = await requireSuperAdmin(request, env);
   if (!session) return json({ ok: false, error: "Super admin access required" }, 403);
@@ -5340,6 +5813,11 @@ async function listAdminLicenseRegistrations(request, env) {
     WITH registration_rows AS (
       SELECT l.id AS license_id, l.customer_id, l.serial_number, upper(l.status) AS license_status,
              l.starts_at AS start_date, l.expires_at AS expiry_date, l.seats,
+             l.offline_validity_days, l.risk_score, l.suspension_reason_code, l.suspension_reason,
+             datetime(l.last_self_service_transfer_at, '+30 days') AS transfer_available_at,
+             CASE WHEN l.last_self_service_transfer_at IS NOT NULL
+                   AND julianday(l.last_self_service_transfer_at) > julianday('now', '-30 days')
+                  THEN 1 ELSE 0 END AS transfer_cooldown_active,
              l.registered_email, c.email AS account_email, c.name AS contact_name,
              COALESCE(NULLIF(o.legal_name, ''), o.name) AS organization_name,
              o.legal_name AS organization_legal_name,
@@ -5354,7 +5832,9 @@ async function listAdminLicenseRegistrations(request, env) {
              (SELECT MAX(la.last_seen_at) FROM license_activations la WHERE la.license_id = l.id) AS last_seen_at,
              (SELECT COUNT(*) FROM license_activations la WHERE la.license_id = l.id) AS total_activation_count,
              (SELECT COUNT(*) FROM license_activations la
-              WHERE la.license_id = l.id AND la.status = 'active') AS active_activation_count
+              WHERE la.license_id = l.id AND la.status = 'active') AS active_activation_count,
+             (SELECT COUNT(*) FROM license_activations la
+              WHERE la.license_id = l.id AND la.status = 'active' AND la.review_status = 'provisional') AS provisional_activation_count
       FROM licenses l
       JOIN customers c ON c.id = l.customer_id
       JOIN products p ON p.id = l.product_id
@@ -5434,6 +5914,13 @@ async function listAdminLicenseRegistrations(request, env) {
       start_date: record.start_date,
       expiry_date: record.expiry_date,
       seats: Number(record.seats || 0),
+      offline_validity_days: Number(record.offline_validity_days || 14),
+      risk_score: Number(record.risk_score || 0),
+      suspension_reason_code: record.suspension_reason_code || null,
+      suspension_reason: record.suspension_reason || null,
+      transfer_cooldown_active: Number(record.transfer_cooldown_active || 0) === 1,
+      transfer_available_at: record.transfer_available_at || null,
+      provisional_activation_count: Number(record.provisional_activation_count || 0),
       product: { code: record.product_code, name: record.product_name },
       edition: record.edition_code ? { code: record.edition_code, name: record.edition_name } : null,
       organization_name: record.organization_name,
@@ -5462,7 +5949,13 @@ async function getAdminLicenseRegistration(request, env, session, licenseId) {
   if (!id) return json({ ok: false, error: "A valid license id is required" }, 400);
   const registration = await env.DB.prepare(
     `SELECT l.id AS license_id, l.serial_number, upper(l.status) AS license_status,
-            l.starts_at AS start_date, l.expires_at AS expiry_date, l.registered_email,
+            l.starts_at AS start_date, l.expires_at AS expiry_date, l.seats,
+            l.offline_validity_days, l.risk_score, l.suspension_reason_code, l.suspension_reason,
+            datetime(l.last_self_service_transfer_at, '+30 days') AS transfer_available_at,
+            CASE WHEN l.last_self_service_transfer_at IS NOT NULL
+                  AND julianday(l.last_self_service_transfer_at) > julianday('now', '-30 days')
+                 THEN 1 ELSE 0 END AS transfer_cooldown_active,
+            l.registered_email,
             c.email AS account_email, c.name AS contact_name, c.phone AS contact_phone,
             c.company AS customer_company, c.status AS customer_status, c.created_at AS customer_created_at,
             COALESCE(NULLIF(o.legal_name, ''), o.name) AS organization_name,
@@ -9800,6 +10293,10 @@ export async function onRequest(context) {
     }
     if (path === "admin/license-governance" && ["GET", "POST"].includes(request.method)) {
       return await handleAdminLicenseGovernance(request, env, origin);
+    }
+    const adminLicenseOverrideMatch = path.match(/^admin\/licenses\/(\d+)\/override$/);
+    if (adminLicenseOverrideMatch && request.method === "POST") {
+      return await handleAdminLicenseOverride(request, env, origin, adminLicenseOverrideMatch[1]);
     }
     const registrationMatch = path.match(/^admin\/license-registrations\/(\d+)$/);
     if (registrationMatch && request.method === "GET") {
