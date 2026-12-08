@@ -25,6 +25,7 @@ const adminState = {
   registrationRequestId: 0,
   reactivationRequestId: 0,
   selectedReactivationId: null,
+  governanceRequestId: 0,
   organizations: [],
   organizationDetailRequestId: 0,
   partners: [],
@@ -1377,15 +1378,18 @@ function renderAdminLicenses(data) {
       const status = String(registration.license_status || '').toLowerCase();
       const activeCount = Number(registration.active_activation_count || 0);
       const totalCount = Number(registration.total_activation_count || 0);
+      const provisionalCount = Number(registration.provisional_activation_count || 0);
+      const riskScore = Number(registration.risk_score || 0);
+      const cooldownActive = Boolean(registration.transfer_cooldown_active);
       const activationLabel = activeCount ? 'Active' : totalCount ? 'Released' : 'Never activated';
-      const canRenew = ['ACTIVE', 'EXPIRED', 'PENDING_RENEWAL'].includes(registration.license_status);
+      const canRenew = ['ACTIVE', 'EXPIRED', 'PENDING_RENEWAL', 'SUSPENDED'].includes(registration.license_status);
       return `<tr>
         <td><strong>${adminEscape(registration.organization_name || 'Organization unavailable')}</strong><small>${adminEscape(registration.product?.name || 'Product')} · ${adminEscape(registration.edition?.name || 'No edition')}</small></td>
-        <td><strong>${adminEscape(registration.serial_number || '—')}</strong><small><span class="status status-${adminEscape(status)}">${adminEscape(registration.license_status || 'Unknown')}</span> · ${adminEscape(registration.start_date || 'No start date')} → ${adminEscape(registration.expiry_date || 'Perpetual')}</small></td>
+        <td><strong>${adminEscape(registration.serial_number || '—')}</strong><small><span class="status status-${adminEscape(status)}">${adminEscape(registration.license_status || 'Unknown')}</span> · ${adminEscape(registration.start_date || 'No start date')} → ${adminEscape(registration.expiry_date || 'Perpetual')}</small>${registration.suspension_reason_code ? `<small class="muted">${adminEscape(registration.suspension_reason_code)}</small>` : ''}${provisionalCount > 0 ? `<small class="muted">7-Day Provisional (${adminEscape(provisionalCount)})</small>` : ''}${cooldownActive ? '<small class="muted">30d transfer cooldown active</small>' : ''}${riskScore > 0 ? `<small class="muted">Risk score: ${adminEscape(riskScore)}</small>` : ''}</td>
         <td class="registration-email"><strong>License email</strong><small>${adminEscape(registration.registered_email_masked || 'Not registered')}</small><strong>Customer contact</strong><small>${adminEscape(registration.contact_email_masked || 'Not available')}</small></td>
-        <td><strong>${adminEscape(activationLabel)}</strong><small>${adminEscape(activeCount)} active · ${adminEscape(totalCount)} total</small><small>First activation: ${adminEscape(registration.first_activation_at || '—')}</small></td>
+        <td><strong>${adminEscape(activationLabel)}</strong><small>${adminEscape(activeCount)}/${adminEscape(registration.seats || 1)} active · ${adminEscape(totalCount)} total</small><small>First activation: ${adminEscape(registration.first_activation_at || '—')}</small></td>
         <td><strong>${adminEscape(registration.last_seen_at || '—')}</strong><small>License created: ${adminEscape(registration.license_created_at || '—')}</small></td>
-        <td class="registration-actions"><button class="secondary" type="button" data-license-print="${id}">Print summary</button><button class="secondary" type="button" data-license-details="${id}">Inspect</button>${registration.license_status === 'ACTIVE' ? `<button class="secondary" type="button" data-license-suspend="${id}">Suspend</button>` : ''}${canRenew ? `<label class="inline-date">Renew through <input type="date" data-license-renew-date="${id}" /></label><button class="secondary" type="button" data-license-renew="${id}">Renew</button>` : ''}</td>
+        <td class="registration-actions"><button class="secondary" type="button" data-license-print="${id}">Print summary</button><button class="secondary" type="button" data-license-details="${id}">Inspect</button>${provisionalCount > 0 ? `<button class="secondary" type="button" data-license-clear-provisional="${id}">Clear provisional</button>` : ''}${registration.license_status === 'SUSPENDED' ? `<button class="primary" type="button" data-license-force-activate="${id}">Unsuspend &amp; activate</button>` : ''}${(activeCount > 0 || cooldownActive || riskScore > 0) ? `<button class="secondary" type="button" data-license-release-unblock="${id}">Release &amp; unblock</button>` : ''}${registration.license_status === 'ACTIVE' ? `<button class="secondary" type="button" data-license-suspend="${id}">Suspend</button>` : ''}${canRenew ? `<label class="inline-date">Renew through <input type="date" data-license-renew-date="${id}" /></label><button class="secondary" type="button" data-license-renew="${id}">Renew</button>` : ''}</td>
       </tr><tr class="admin-license-detail-row" data-license-detail-row="${id}" hidden><td colspan="6"><div class="license-details hidden" data-license-detail-panel="${id}"></div></td></tr>`;
     }).join('')}</tbody>
   </table></div>`;
@@ -1530,17 +1534,70 @@ async function loadLicenseRegistrations({ resetPage = false } = {}) {
   }
 }
 
+function renderAdminGovernanceQueue(items) {
+  const state = admin$('#adminGovernanceState');
+  const list = admin$('#adminGovernanceList');
+  if (!state || !list) return;
+  if (!items.length) {
+    state.className = 'state-panel';
+    state.textContent = 'No provisional activations, risk flags, or suspended licenses need review.';
+    list.classList.add('hidden');
+    list.innerHTML = '';
+    return;
+  }
+  state.classList.add('hidden');
+  list.classList.remove('hidden');
+  list.innerHTML = `<div class="admin-license-table-wrap"><table class="admin-license-table">
+    <thead><tr><th>Organization / Serial</th><th>License &amp; Risk</th><th>Active Installation</th><th>Reason / Expiry</th><th>Actions</th></tr></thead>
+    <tbody>${items.map((item) => {
+      const lid = adminEscape(item.license_id);
+      const aid = item.activation_id ? adminEscape(item.activation_id) : '';
+      return `<tr>
+        <td><strong>${adminEscape(item.organization_name || 'Organization')}</strong><small>Serial ${adminEscape(item.serial_number)} · ${adminEscape(item.customer_email || '')}</small></td>
+        <td><strong>${adminEscape(item.license_status)}</strong><small>Risk score: ${adminEscape(item.risk_score ?? 0)} · Review: ${adminEscape(item.review_status || '—')}</small>${item.suspension_reason_code ? `<small>${adminEscape(item.suspension_reason_code)}</small>` : ''}</td>
+        <td><strong>${adminEscape(item.installation_id || 'No active machine')}</strong><small>Last seen: ${adminEscape(item.last_seen_at || '—')}</small></td>
+        <td><small>${adminEscape(item.suspension_reason || item.decision_reason || 'Provisional window active')}</small>${item.provisional_expires_at ? `<small>Window ends: ${adminEscape(item.provisional_expires_at)}</small>` : ''}</td>
+        <td class="registration-actions">
+          ${item.review_status === 'provisional' ? `<button class="primary" type="button" data-gov-action="approve_clear" data-license-id="${lid}" data-activation-id="${aid}">Approve &amp; clear</button>` : ''}
+          ${item.license_status === 'SUSPENDED' ? `<button class="primary" type="button" data-gov-action="unsuspend" data-license-id="${lid}" data-activation-id="${aid}">Unsuspend &amp; activate</button>` : ''}
+          <button class="secondary" type="button" data-gov-release-unblock="${lid}">Release all &amp; unblock</button>
+          ${aid ? `<button class="secondary" type="button" data-gov-action="reject_surrender" data-license-id="${lid}" data-activation-id="${aid}">Revoke device</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('')}</tbody>
+  </table></div>`;
+}
+
+async function loadAdminLicenseGovernance() {
+  const state = admin$('#adminGovernanceState');
+  const list = admin$('#adminGovernanceList');
+  if (!state || !list) return;
+  const reqId = ++adminState.governanceRequestId;
+  state.className = 'state-panel';
+  state.textContent = 'Loading governance queue...';
+  list.classList.add('hidden');
+  try {
+    const data = await adminApi('admin/license-governance');
+    if (reqId !== adminState.governanceRequestId) return;
+    renderAdminGovernanceQueue(data.items || []);
+  } catch (error) {
+    if (reqId !== adminState.governanceRequestId) return;
+    state.className = 'state-panel error-state';
+    state.textContent = `Governance queue is unavailable: ${error.message}`;
+  }
+}
+
 function renderAdminReactivationRequests(requests) {
   const state = admin$('#adminReactivationState');
   const list = admin$('#adminReactivationList');
   if (!requests.length) {
     state.className = 'state-panel';
-    state.textContent = 'No pending license reactivation requests.';
+    state.textContent = 'No license reactivation requests match this filter.';
     list.classList.add('hidden');
     list.innerHTML = '';
     adminState.selectedReactivationId = null;
     admin$('#adminReactivationDetail').className = 'card state-panel';
-    admin$('#adminReactivationDetail').textContent = 'New customer requests will appear here.';
+    admin$('#adminReactivationDetail').textContent = 'Customer reactivation requests will appear here.';
     return;
   }
   state.classList.add('hidden');
@@ -1550,7 +1607,7 @@ function renderAdminReactivationRequests(requests) {
       type="button" data-admin-reactivation="${adminEscape(item.request_id)}"
       aria-pressed="${item.request_id === adminState.selectedReactivationId}">
       <span class="admin-support-ticket-head">
-        <span>${adminEscape(item.product_name)} · ${adminEscape(item.serial_number)}</span>
+        <span>${adminEscape(item.product_name)} · ${adminEscape(item.serial_number)} · ${adminEscape(String(item.status || '').toUpperCase())}</span>
         <span class="status">${adminEscape(item.active_activation_count)}/${adminEscape(item.seats)} seats</span>
       </span>
       <strong>${adminEscape(item.customer_name || 'Customer')}</strong>
@@ -1587,28 +1644,29 @@ async function loadAdminLicenseReactivationDetail(requestId) {
           ? `<dt>Surrender confirmed</dt><dd>Yes — ${adminEscape(item.surrender_reason || 'Reason not provided')}</dd>`
           : '<dt>Surrender confirmed</dt><dd>No</dd>'}
       </dl>
-      ${item.status !== 'pending' ? `<p class="message">This request is ${adminEscape(item.status)} and can no longer be reviewed.</p>` : ''}
+      ${item.status !== 'pending' ? `<p class="message">Current request status: <strong>${adminEscape(item.status)}</strong>${item.status !== 'completed' ? ' — use Admin Override below if you want to approve &amp; activate immediately.' : '.'}</p>` : ''}
       <form data-admin-reactivation-review="${adminEscape(item.request_id)}">
         <div class="form-grid">
           <div class="full">
-            <label for="adminReactivationReplacement">Active installation to replace${requiresReplacement ? ' (required)' : ' (optional)'}</label>
-            <select id="adminReactivationReplacement" name="replaced_activation_id" ${requiresReplacement ? 'required' : ''}>
-              <option value="">Do not replace an installation</option>
+            <label for="adminReactivationReplacement">Active installation to replace${requiresReplacement ? ' (auto-picks oldest when Admin Override is checked)' : ' (optional)'}</label>
+            <select id="adminReactivationReplacement" name="replaced_activation_id">
+              <option value="">Auto-pick / Do not replace an installation</option>
               ${active.map((activation) => `<option value="${adminEscape(activation.id)}">Installation …${adminEscape(String(activation.installation_id).slice(-8))} · last seen ${adminEscape(activation.last_seen_at || 'unknown')}</option>`).join('')}
             </select>
-            ${requiresReplacement ? '<small class="muted">The license has no free seat; one active installation must be released.</small>' : ''}
+            ${requiresReplacement ? '<small class="muted">The license has no free seat; select a slot or enable Admin Override to auto-release the oldest installation.</small>' : ''}
           </div>
           ${Number(item.surrender_confirmed || 0) === 1
             ? '<div class="full"><div class="message"><strong>Surrender confirmed.</strong> Customer confirmed releasing the prior installation.</div></div>'
             : ''}
+          <div class="full"><label><input name="admin_override" type="checkbox" value="true" ${item.status !== 'pending' ? 'checked' : ''} /> <strong>Admin Override</strong> — approve immediately without phone check, clear 30-day cooldown &amp; risk hold, and auto-release full seats if needed</label></div>
           ${cooldown
-            ? `<div class="full"><label><input name="cooldown_override" type="checkbox" value="true" /> Override the 30-day transfer cooldown (available ${adminEscape(item.transfer_available_at)})</label><small class="muted">Use only after verifying the customer by phone and documenting the reason.</small></div>`
+            ? `<div class="full"><label><input name="cooldown_override" type="checkbox" value="true" /> Override the 30-day transfer cooldown (available ${adminEscape(item.transfer_available_at)})</label><small class="muted">Use only after verifying the customer by phone or Admin Override.</small></div>`
             : ''}
           <div class="full"><label><input name="phone_confirmed" type="checkbox" value="true" /> I called and confirmed with the customer at the registered phone number</label></div>
           <div class="full"><label for="adminReactivationReason">Decision reason</label><textarea id="adminReactivationReason" name="reason" minlength="10" maxlength="500" rows="3" required></textarea></div>
         </div>
         <div class="form-actions">
-          <button class="primary" type="submit" name="decision" value="approve" ${item.status !== 'pending' ? 'disabled' : ''}>Approve</button>
+          <button class="primary" type="submit" name="decision" value="approve" ${item.status === 'completed' ? 'disabled' : ''}>Approve &amp; enable activation</button>
           <button class="secondary" type="submit" name="decision" value="reject" ${item.status !== 'pending' ? 'disabled' : ''}>Reject</button>
         </div>
         <p data-admin-reactivation-feedback class="message" role="status"></p>
@@ -1624,11 +1682,13 @@ async function loadAdminLicenseReactivations(preferredRequestId = adminState.sel
   const requestSequence = ++adminState.reactivationRequestId;
   const state = admin$('#adminReactivationState');
   const list = admin$('#adminReactivationList');
+  const filterSelect = admin$('#adminReactivationStatusFilter');
+  const statusFilter = filterSelect ? filterSelect.value || 'pending' : 'pending';
   state.className = 'state-panel';
   state.textContent = 'Loading reactivation requests...';
   list.classList.add('hidden');
   try {
-    const data = await adminApi('admin/license-reactivations');
+    const data = await adminApi(`admin/license-reactivations?status=${encodeURIComponent(statusFilter)}`);
     if (requestSequence !== adminState.reactivationRequestId) return;
     const requests = data.requests || [];
     const selected = requests.find((item) => item.request_id === preferredRequestId) || requests[0];
@@ -1672,14 +1732,54 @@ function renderLicenseDetails(licenseId, data, { allowActivationRevoke = true } 
         ['First activation', registration.first_activation_at],
         ['Last seen', registration.last_seen_at],
         ['Installations', `${registration.active_activation_count} active / ${registration.total_activation_count} total`],
+        ['Seats / Offline lease', `${registration.seats || 1} seats · ${registration.offline_validity_days || 14} days`],
+        ['Risk / Cooldown', `Risk ${registration.risk_score ?? 0}${registration.transfer_cooldown_active ? ` · Cooldown until ${registration.transfer_available_at || '30d'}` : ' · No transfer cooldown'}`],
       ],
     },
   ].map((group) => `<section><h4>${adminEscape(group.title)}</h4><dl>${group.fields.map(([label, value]) => `<dt>${adminEscape(label)}</dt><dd>${adminEscape(value || 'Not available')}</dd>`).join('')}</dl></section>`).join('');
   const entitlements = data.entitlements.entitlements.map((item) => `<div><dt>${adminEscape(item.key)}</dt><dd>${adminEscape(typeof item.value === 'object' ? JSON.stringify(item.value) : item.value)}</dd></div>`).join('');
-  const activations = data.activations.activations.map((item, index) => `<li><strong>Installation ${index + 1} (${adminEscape(String(item.installation_id || '').slice(-4) || '—')})</strong> · ${adminEscape(item.status)} · Last seen ${adminEscape(item.last_seen_at || '—')}${item.status === 'active' && allowActivationRevoke ? ` <button type="button" class="text-button" data-activation-revoke="${adminEscape(item.id)}" data-license-id="${adminEscape(licenseId)}">Revoke</button>` : ''}</li>`).join('');
+  const activations = data.activations.activations.map((item, index) => `<li><strong>Installation ${index + 1} (${adminEscape(item.installation_id || '—')})</strong> · ${adminEscape(item.status)}${item.review_status ? ` (${adminEscape(item.review_status)})` : ''} · Last seen ${adminEscape(item.last_seen_at || '—')}${item.status === 'active' && allowActivationRevoke ? ` <button type="button" class="text-button" data-activation-release-unblock="${adminEscape(item.id)}" data-license-id="${adminEscape(licenseId)}">Release &amp; clear cooldown</button> <button type="button" class="text-button" data-activation-revoke="${adminEscape(item.id)}" data-license-id="${adminEscape(licenseId)}">Revoke</button>` : ''}</li>`).join('');
   const artifacts = data.artifacts.artifacts.map((item) => `<li>${adminEscape(item.document_id)} · ${adminEscape(item.algorithm)} · key ${adminEscape(item.key_id)} · ${adminEscape(item.issued_at)}</li>`).join('');
   const events = data.events.events.map((item) => `<li>${adminEscape(item.created_at)} · ${adminEscape(item.event_type)} · ${adminEscape(item.previous_status || '—')} → ${adminEscape(item.new_status || '—')}</li>`).join('');
-  return `<div class="registration-detail-grid">${registrationGroups}</div><div class="license-detail-grid"><section><h4>Entitlements</h4><dl class="entitlement-list">${entitlements || '<dd>None</dd>'}</dl></section><section><h4>Activations</h4><ul>${activations || '<li>None</li>'}</ul></section><section><h4>Signed artifacts</h4><ul>${artifacts || '<li>None</li>'}</ul></section><section><h4>Lifecycle timeline</h4><ul>${events || '<li>No lifecycle events recorded</li>'}</ul></section></div>`;
+  const overridePanel = allowActivationRevoke ? `
+    <div class="license-detail-grid">
+      <section>
+        <h4>Admin override &amp; release controls</h4>
+        <div class="form-actions" style="margin-bottom:.75rem">
+          <button type="button" class="primary" data-license-force-activate="${adminEscape(licenseId)}">Force activate / unsuspend &amp; clear provisional</button>
+          <button type="button" class="secondary" data-license-release-unblock="${adminEscape(licenseId)}">Release all slots &amp; enable reactivation</button>
+        </div>
+        <form data-license-override-form="${adminEscape(licenseId)}">
+          <div class="form-grid">
+            <div><label>Seats <input name="seats" type="number" min="1" max="10000" value="${adminEscape(registration.seats || 1)}" /></label></div>
+            <div><label>Offline lease (days) <input name="offline_validity_days" type="number" min="1" max="365" value="${adminEscape(registration.offline_validity_days || 14)}" /></label></div>
+            <div><label>Start date <input name="start_date" type="date" value="${adminEscape(registration.start_date || '')}" /></label></div>
+            <div><label>Expiry date <input name="expiry_date" type="date" value="${adminEscape(registration.expiry_date || '')}" /></label></div>
+            <div><label>Status <select name="force_status"><option value="ACTIVE" ${registration.license_status === 'ACTIVE' ? 'selected' : ''}>ACTIVE</option><option value="SUSPENDED" ${registration.license_status === 'SUSPENDED' ? 'selected' : ''}>SUSPENDED</option><option value="PENDING_RENEWAL" ${registration.license_status === 'PENDING_RENEWAL' ? 'selected' : ''}>PENDING_RENEWAL</option></select></label></div>
+            <div><label><input name="clear_expiry" type="checkbox" value="true" /> Make perpetual (clear expiry)</label><br /><label><input name="clear_cooldown" type="checkbox" value="true" checked /> Clear 30d cooldown &amp; reset risk</label></div>
+            <div class="full"><label>Override audit reason (min 10 chars) <input name="reason" maxlength="500" minlength="10" required placeholder="Document why this license override is authorized" /></label></div>
+          </div>
+          <div class="form-actions"><button class="primary" type="submit">Apply license override</button></div>
+          <p data-license-override-feedback class="message" role="status"></p>
+        </form>
+      </section>
+      <section>
+        <h4>Direct hardware activation &amp; offline signed response</h4>
+        <p class="muted">Pre-approve a new motherboard/server Hardware ID or upload a customer offline-request JSON to issue a cleared, immediately usable signed license response.</p>
+        <form data-license-direct-hardware-form="${adminEscape(licenseId)}">
+          <div class="form-grid">
+            <div class="full"><label>Optional: load PrathamOne offline-request JSON <input type="file" accept="application/json,.json" data-license-offline-req-file /></label></div>
+            <div><label>Target Hardware ID <input name="installation_id" maxlength="36" required placeholder="PRATHAM-XXXX-XXXX-XXXX-XXXX" /></label></div>
+            <div><label>Activation UUID (blank = auto) <input name="activation_identifier" maxlength="36" placeholder="Optional UUID from request" /></label></div>
+            <div class="full"><label><input name="release_existing" type="checkbox" value="true" checked /> Release prior active installation slots on this license</label></div>
+            <div class="full"><label>Override audit reason (min 10 chars) <input name="reason" maxlength="500" minlength="10" required value="Admin authorized hardware transfer and direct signed artifact issuance" /></label></div>
+          </div>
+          <div class="form-actions"><button class="primary" type="submit">Approve hardware &amp; download signed JSON</button></div>
+          <p data-license-direct-hw-feedback class="message" role="status"></p>
+        </form>
+      </section>
+    </div>` : '';
+  return `<div class="registration-detail-grid">${registrationGroups}</div><div class="license-detail-grid"><section><h4>Entitlements</h4><dl class="entitlement-list">${entitlements || '<dd>None</dd>'}</dl></section><section><h4>Activations</h4><ul>${activations || '<li>None</li>'}</ul></section><section><h4>Signed artifacts</h4><ul>${artifacts || '<li>None</li>'}</ul></section><section><h4>Lifecycle timeline</h4><ul>${events || '<li>No lifecycle events recorded</li>'}</ul></section></div>${overridePanel}`;
 }
 
 async function loadLicenseDetails(licenseId, panel, options = {}) {
@@ -2058,6 +2158,7 @@ function selectAdminProductTab(tabName) {
     panel.hidden = panel.dataset.productPanel !== tabName;
   });
   if (tabName === 'licenses') {
+    loadAdminLicenseGovernance();
     loadLicenseRegistrations();
     loadAdminLicenseReactivations();
   }
@@ -2154,6 +2255,77 @@ admin$('#adminSupportFilters').addEventListener('submit', (event) => {
   loadAdminSupportTickets(1, null);
 });
 admin$('#adminReactivationRefresh').addEventListener('click', () => loadAdminLicenseReactivations());
+const adminReactivationFilterEl = admin$('#adminReactivationStatusFilter');
+if (adminReactivationFilterEl) {
+  adminReactivationFilterEl.addEventListener('change', () => loadAdminLicenseReactivations(null));
+}
+const adminGovRefreshEl = admin$('#adminGovernanceRefresh');
+if (adminGovRefreshEl) adminGovRefreshEl.addEventListener('click', () => loadAdminLicenseGovernance());
+const adminGovSweepEl = admin$('#adminGovernanceSweep');
+if (adminGovSweepEl) {
+  adminGovSweepEl.addEventListener('click', async () => {
+    adminGovSweepEl.disabled = true;
+    try {
+      const res = await adminApi('admin/license-governance', { method: 'POST', body: JSON.stringify({ action: 'sweep' }) });
+      await Promise.all([loadAdminLicenseGovernance(), loadLicenseRegistrations()]);
+      const state = admin$('#adminGovernanceState');
+      if (state) {
+        state.classList.remove('hidden');
+        state.textContent = `Sweep done: ${res.sweep?.auto_approved_count || 0} auto-approved, ${res.sweep?.surrendered_count || 0} surrendered, ${res.sweep?.suspended_count || 0} held.`;
+      }
+    } catch (error) {
+      admin$('#adminError').classList.remove('hidden');
+      adminMessage(admin$('#adminError'), error.message, false);
+    } finally {
+      adminGovSweepEl.disabled = false;
+    }
+  });
+}
+const adminGovListEl = admin$('#adminGovernanceList');
+if (adminGovListEl) {
+  adminGovListEl.addEventListener('click', async (event) => {
+    const govBtn = event.target.closest('[data-gov-action]');
+    if (govBtn) {
+      const reason = window.prompt('Enter audit reason (at least 10 characters):', 'Admin verified customer license and authorized activation');
+      if (!reason || reason.trim().length < 10) return;
+      govBtn.disabled = true;
+      try {
+        await adminApi('admin/license-governance', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: govBtn.dataset.govAction,
+            license_id: Number(govBtn.dataset.licenseId),
+            activation_id: govBtn.dataset.activationId ? Number(govBtn.dataset.activationId) : null,
+            reason: reason.trim(),
+          }),
+        });
+        await Promise.all([loadAdminLicenseGovernance(), loadLicenseRegistrations()]);
+      } catch (error) {
+        admin$('#adminError').classList.remove('hidden');
+        adminMessage(admin$('#adminError'), error.message, false);
+        govBtn.disabled = false;
+      }
+      return;
+    }
+    const relBtn = event.target.closest('[data-gov-release-unblock]');
+    if (relBtn) {
+      const reason = window.prompt('Enter release & unblock audit reason (at least 10 characters):', 'Admin released all slots and enabled immediate reactivation');
+      if (!reason || reason.trim().length < 10) return;
+      relBtn.disabled = true;
+      try {
+        await adminApi(`admin/licenses/${relBtn.dataset.govReleaseUnblock}/override`, {
+          method: 'POST',
+          body: JSON.stringify({ override_action: 'release_and_unblock', reason: reason.trim() }),
+        });
+        await Promise.all([loadAdminLicenseGovernance(), loadLicenseRegistrations()]);
+      } catch (error) {
+        admin$('#adminError').classList.remove('hidden');
+        adminMessage(admin$('#adminError'), error.message, false);
+        relBtn.disabled = false;
+      }
+    }
+  });
+}
 admin$('#adminReactivationList').addEventListener('click', (event) => {
   const button = event.target.closest('[data-admin-reactivation]');
   if (!button) return;
@@ -2171,9 +2343,10 @@ admin$('#adminReactivationDetail').addEventListener('submit', async (event) => {
   const decision = event.submitter?.value;
   if (!['approve', 'reject'].includes(decision)) return;
   const values = new FormData(form);
-  if (decision === 'approve' && values.get('phone_confirmed') !== 'true') {
+  const adminOverride = values.get('admin_override') === 'true';
+  if (decision === 'approve' && !adminOverride && values.get('phone_confirmed') !== 'true') {
     adminMessage(form.querySelector('[data-admin-reactivation-feedback]'),
-      'Confirm the phone call before approving.', false);
+      'Confirm the phone call or select Admin Override before approving.', false);
     return;
   }
   const buttons = [...form.querySelectorAll('button[type="submit"]')];
@@ -2191,11 +2364,12 @@ admin$('#adminReactivationDetail').addEventListener('submit', async (event) => {
         decision,
         reason: values.get('reason'),
         phone_confirmed: values.get('phone_confirmed') === 'true',
+        admin_override: adminOverride,
         replaced_activation_id: replacedActivation ? Number(replacedActivation) : null,
         cooldown_override: values.get('cooldown_override') === 'true',
       }),
     });
-    await loadAdminLicenseReactivations(null);
+    await Promise.all([loadAdminLicenseReactivations(null), loadAdminLicenseGovernance(), loadLicenseRegistrations()]);
     const state = admin$('#adminReactivationState');
     if (!state.classList.contains('hidden')) {
       state.textContent = `Request ${decision === 'approve' ? 'approved' : 'rejected'}.`;
@@ -3089,6 +3263,25 @@ admin$('#adminLicensesList').addEventListener('click', async (event) => {
     return;
   }
 
+  const releaseActButton = event.target.closest('[data-activation-release-unblock]');
+  if (releaseActButton) {
+    const reason = window.prompt('Audit reason for releasing this slot & clearing cooldown (min 10 chars):', 'Admin released installation and cleared transfer cooldown');
+    if (!reason || reason.trim().length < 10) return;
+    releaseActButton.disabled = true;
+    try {
+      await adminApi(`licenses/${releaseActButton.dataset.licenseId}/activations/${releaseActButton.dataset.activationReleaseUnblock}/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({ clear_cooldown: true, reset_risk: true, reason: reason.trim() }),
+      });
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+    } catch (error) {
+      adminMessage(admin$('#adminError'), error.message, false);
+      admin$('#adminError').classList.remove('hidden');
+      releaseActButton.disabled = false;
+    }
+    return;
+  }
+
   const revokeButton = event.target.closest('[data-activation-revoke]');
   if (revokeButton) {
     if (!window.confirm('Revoke this activation? The action is audited and cannot be undone.')) return;
@@ -3100,6 +3293,67 @@ admin$('#adminLicensesList').addEventListener('click', async (event) => {
       adminMessage(admin$('#adminError'), error.message, false);
       admin$('#adminError').classList.remove('hidden');
       revokeButton.disabled = false;
+    }
+    return;
+  }
+
+  const forceActivateButton = event.target.closest('[data-license-force-activate]');
+  if (forceActivateButton) {
+    const reason = window.prompt('Audit reason to unsuspend/force activate & clear provisional status (min 10 chars):', 'Admin verified and force-activated license');
+    if (!reason || reason.trim().length < 10) return;
+    forceActivateButton.disabled = true;
+    try {
+      await adminApi(`admin/licenses/${forceActivateButton.dataset.licenseForceActivate}/override`, {
+        method: 'POST',
+        body: JSON.stringify({ override_action: 'force_activate', reason: reason.trim() }),
+      });
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+    } catch (error) {
+      adminMessage(admin$('#adminError'), error.message, false);
+      admin$('#adminError').classList.remove('hidden');
+      forceActivateButton.disabled = false;
+    }
+    return;
+  }
+
+  const clearProvButton = event.target.closest('[data-license-clear-provisional]');
+  if (clearProvButton) {
+    const reason = window.prompt('Audit reason to approve & clear 7-day provisional status (min 10 chars):', 'Admin approved and cleared 7-day provisional review');
+    if (!reason || reason.trim().length < 10) return;
+    clearProvButton.disabled = true;
+    try {
+      await adminApi('admin/license-governance', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'approve_clear',
+          license_id: Number(clearProvButton.dataset.licenseClearProvisional),
+          reason: reason.trim(),
+        }),
+      });
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+    } catch (error) {
+      adminMessage(admin$('#adminError'), error.message, false);
+      admin$('#adminError').classList.remove('hidden');
+      clearProvButton.disabled = false;
+    }
+    return;
+  }
+
+  const releaseAllButton = event.target.closest('[data-license-release-unblock]');
+  if (releaseAllButton) {
+    const reason = window.prompt('Audit reason to release all active installations & enable reactivation (min 10 chars):', 'Admin released active installations and enabled customer reactivation');
+    if (!reason || reason.trim().length < 10) return;
+    releaseAllButton.disabled = true;
+    try {
+      await adminApi(`admin/licenses/${releaseAllButton.dataset.licenseReleaseUnblock}/override`, {
+        method: 'POST',
+        body: JSON.stringify({ override_action: 'release_and_unblock', reason: reason.trim() }),
+      });
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+    } catch (error) {
+      adminMessage(admin$('#adminError'), error.message, false);
+      admin$('#adminError').classList.remove('hidden');
+      releaseAllButton.disabled = false;
     }
     return;
   }
@@ -3139,6 +3393,109 @@ admin$('#adminLicensesList').addEventListener('click', async (event) => {
       adminMessage(admin$('#adminError'), error.message, false);
       admin$('#adminError').classList.remove('hidden');
       renewButton.disabled = false;
+    }
+  }
+});
+
+admin$('#adminLicensesList').addEventListener('change', async (event) => {
+  const fileInput = event.target.closest('[data-license-offline-req-file]');
+  if (!fileInput) return;
+  const form = fileInput.closest('[data-license-direct-hardware-form]');
+  const feedback = form?.querySelector('[data-license-direct-hw-feedback]');
+  const file = fileInput.files?.[0];
+  if (!form || !file) return;
+  try {
+    if (file.size > 32 * 1024) throw new Error('The offline request file is too large.');
+    const parsed = JSON.parse(await file.text());
+    if (!parsed || typeof parsed.installation_id !== 'string' || typeof parsed.activation_identifier !== 'string') {
+      throw new Error('Invalid offline activation request file.');
+    }
+    form.querySelector('[name="installation_id"]').value = parsed.installation_id;
+    form.querySelector('[name="activation_identifier"]').value = parsed.activation_identifier;
+    if (parsed.refresh_public_key) {
+      form.dataset.refreshPublicKey = String(parsed.refresh_public_key);
+    }
+    adminMessage(feedback, `Loaded request for hardware ${parsed.installation_id}.`, true);
+  } catch (error) {
+    adminMessage(feedback, error.message || 'Could not parse offline request JSON.', false);
+    fileInput.value = '';
+  }
+});
+
+admin$('#adminLicensesList').addEventListener('submit', async (event) => {
+  const overrideForm = event.target.closest('[data-license-override-form]');
+  if (overrideForm) {
+    event.preventDefault();
+    const licenseId = overrideForm.dataset.licenseOverrideForm;
+    const feedback = overrideForm.querySelector('[data-license-override-feedback]');
+    const button = overrideForm.querySelector('button[type="submit"]');
+    const values = new FormData(overrideForm);
+    button.disabled = true;
+    adminMessage(feedback, 'Applying override...', true);
+    try {
+      await adminApi(`admin/licenses/${encodeURIComponent(licenseId)}/override`, {
+        method: 'POST',
+        body: JSON.stringify({
+          override_action: 'update_limits',
+          seats: values.get('seats') ? Number(values.get('seats')) : null,
+          offline_validity_days: values.get('offline_validity_days') ? Number(values.get('offline_validity_days')) : null,
+          start_date: values.get('start_date') || null,
+          expiry_date: values.get('expiry_date') || null,
+          clear_expiry: values.get('clear_expiry') === 'true',
+          clear_cooldown: values.get('clear_cooldown') === 'true',
+          reset_risk: values.get('clear_cooldown') === 'true',
+          force_status: values.get('force_status') || null,
+          reason: values.get('reason'),
+        }),
+      });
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+      adminMessage(feedback, 'License override applied and audited.', true);
+    } catch (error) {
+      adminMessage(feedback, error.message || 'Override failed.', false);
+    } finally {
+      button.disabled = false;
+    }
+    return;
+  }
+
+  const directHwForm = event.target.closest('[data-license-direct-hardware-form]');
+  if (directHwForm) {
+    event.preventDefault();
+    const licenseId = directHwForm.dataset.licenseDirectHardwareForm;
+    const feedback = directHwForm.querySelector('[data-license-direct-hw-feedback]');
+    const button = directHwForm.querySelector('button[type="submit"]');
+    const values = new FormData(directHwForm);
+    button.disabled = true;
+    adminMessage(feedback, 'Issuing direct hardware approval and signed artifact...', true);
+    try {
+      const result = await adminApi(`admin/licenses/${encodeURIComponent(licenseId)}/override`, {
+        method: 'POST',
+        body: JSON.stringify({
+          override_action: 'approve_hardware_activation',
+          installation_id: String(values.get('installation_id') || '').trim(),
+          activation_identifier: String(values.get('activation_identifier') || '').trim() || null,
+          refresh_public_key: directHwForm.dataset.refreshPublicKey || null,
+          release_existing: values.get('release_existing') === 'true',
+          reason: values.get('reason'),
+        }),
+      });
+      if (result?.artifact) {
+        const blob = new Blob([JSON.stringify(result.artifact, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `prathamone-license-response-${result.serial_number || licenseId}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+      await Promise.all([loadAdminProducts(), loadAdminLicenseGovernance()]);
+      adminMessage(feedback, `Hardware ${result.installation_id} activated & signed JSON downloaded.`, true);
+    } catch (error) {
+      adminMessage(feedback, error.message || 'Direct hardware activation failed.', false);
+    } finally {
+      button.disabled = false;
     }
   }
 });
