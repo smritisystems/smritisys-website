@@ -3104,7 +3104,7 @@ async function manageLicenseActivation(request, env, origin) {
   if (!license || license.product_code !== productCode) {
     return json({ ok: false, error: "License activation not found" }, 404, origin);
   }
-  if (license.status !== "ACTIVE" || license.activation_status !== "active") {
+  if (license.status !== "ACTIVE" || !["active", "revoked"].includes(license.activation_status)) {
     return json({ ok: false, error: "This license activation is not active" }, 409, origin);
   }
   const publicKeyBytes = decodeBase64Url(license.refresh_public_key);
@@ -3125,12 +3125,15 @@ async function manageLicenseActivation(request, env, origin) {
     return json({ ok: false, error: "Installation management signature could not be verified" }, 403, origin);
   }
 
-  const cooldown = await env.DB.prepare(
-    `SELECT datetime(last_self_service_transfer_at, '+30 days') AS transfer_available_at
-     FROM licenses
-     WHERE id = ? AND last_self_service_transfer_at IS NOT NULL
-       AND julianday(last_self_service_transfer_at) > julianday('now', '-30 days')`
-  ).bind(license.id).first();
+  const isAlreadyRevoked = license.activation_status === "revoked";
+  const cooldown = !isAlreadyRevoked
+    ? await env.DB.prepare(
+        `SELECT datetime(last_self_service_transfer_at, '+30 days') AS transfer_available_at
+         FROM licenses
+         WHERE id = ? AND last_self_service_transfer_at IS NOT NULL
+           AND julianday(last_self_service_transfer_at) > julianday('now', '-30 days')`
+      ).bind(license.id).first()
+    : null;
   if (cooldown) {
     return json({
       ok: false,
@@ -3148,6 +3151,15 @@ async function manageLicenseActivation(request, env, origin) {
   ).bind(license.id, activationIdentifier, nonce).run();
   if (Number(nonceResult?.meta?.changes || 0) !== 1) {
     return json({ ok: false, error: "License management request has already been used" }, 409, origin);
+  }
+
+  if (isAlreadyRevoked) {
+    return json({
+      ok: true,
+      deactivated: true,
+      already_revoked: true,
+      transfer_cooldown_days: 0,
+    }, 200, origin);
   }
   const deactivationResults = await env.DB.batch([
     env.DB.prepare(
