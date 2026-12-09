@@ -2603,6 +2603,44 @@ test("pre-generated license codes retain hash and encrypted key, claim once, and
   });
   assert.equal(replayedDeactivation.status, 409);
 
+  // Fresh-nonce signed deactivation on an already-revoked/admin-released installation must succeed
+  // cleanly without triggering a new transfer cooldown so desktop clients can release locally.
+  const ackNonce = "88888888-8888-4888-8888-888888888888";
+  const ackTimestamp = Date.now();
+  const ackMessage = [
+    "license-management-v1",
+    "deactivate",
+    activation.product_code,
+    activation.company_binding,
+    activation.installation_id,
+    activation.activation_identifier,
+    ackTimestamp,
+    ackNonce,
+  ].join("\n");
+  const ackSignature = Buffer.from(await crypto.subtle.sign(
+    { name: "Ed25519" },
+    refreshPair.privateKey,
+    Buffer.from(ackMessage),
+  )).toString("base64url");
+  const revokedAck = await callApi(d1, "license/manage", {
+    method: "POST",
+    body: {
+      action: "deactivate",
+      product_code: activation.product_code,
+      company_binding: activation.company_binding,
+      installation_id: activation.installation_id,
+      activation_identifier: activation.activation_identifier,
+      timestamp: ackTimestamp,
+      nonce: ackNonce,
+      signature: ackSignature,
+    },
+    bindings,
+  });
+  assert.equal(revokedAck.status, 200);
+  assert.equal(revokedAck.data.deactivated, true);
+  assert.equal(revokedAck.data.already_revoked, true);
+  assert.equal(revokedAck.data.transfer_cooldown_days, 0);
+
   const originalFetch = globalThis.fetch;
   const emailMessages = [];
   globalThis.fetch = async (_url, options) => {
