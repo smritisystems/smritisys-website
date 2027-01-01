@@ -10022,6 +10022,195 @@ async function handleListDemos(request, env) {
   return json({ ok: true, demos: results });
 }
 
+export async function computeLicenseVersion(license, entitlements) {
+  const sortedEntitlements = Object.fromEntries(
+    Object.keys(entitlements || {})
+      .sort()
+      .map((key) => [key, entitlements[key]?.value ?? entitlements[key]]),
+  );
+  const basis = JSON.stringify({
+    license_id: String(license.id),
+    product_code: license.product_code,
+    edition_code: license.edition_code || null,
+    status: String(license.status || "").toUpperCase(),
+    starts_at: license.starts_at || null,
+    expires_at: license.expires_at || null,
+    seats: Number(license.seats || 1),
+    entitlements: sortedEntitlements,
+  });
+  return sha256Hex(basis);
+}
+
+export async function handleLicenseHeartbeat(request, env, origin) {
+  const rateLimit = await requireRateLimit(env, request, "license-heartbeat", 30, 60);
+  if (rateLimit) return rateLimit;
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "A JSON heartbeat request is required" }, 400, origin);
+  }
+
+  const rawLicenseId = boundedString(String(body?.license_id ?? ""), 64);
+  const deviceId = boundedString(body?.device_id, 128);
+  const productCode = boundedString(body?.product_code, 100);
+  const appVersion = boundedString(body?.app_version, 40) || "unknown";
+  const currentLicenseVersion = boundedString(body?.current_license_version, 128) || "";
+
+  if (!rawLicenseId || !deviceId || !productCode) {
+    return json(
+      { ok: false, error: "license_id, device_id, and product_code are required" },
+      400,
+      origin,
+    );
+  }
+
+  const numericLicenseId = /^\d+$/.test(rawLicenseId) ? Number(rawLicenseId) : null;
+  const license = await env.DB.prepare(
+    `SELECT l.id, l.customer_id, l.product_id, l.serial_number, l.offline_validity_days,
+            l.status, l.starts_at, l.expires_at, l.seats,
+            l.suspension_reason_code, l.suspension_reason, l.organization_id,
+            p.slug AS product_code, p.billing_period, le.edition_id, pe.code AS edition_code
+     FROM licenses l
+     JOIN products p ON p.id = l.product_id
+     LEFT JOIN license_editions le ON le.license_id = l.id
+     LEFT JOIN product_editions pe ON pe.id = le.edition_id
+     WHERE ${numericLicenseId !== null ? "l.id = ?" : "l.serial_number = ?"}
+     LIMIT 1`,
+  ).bind(numericLicenseId !== null ? numericLicenseId : rawLicenseId).first();
+
+  if (!license) {
+    return json({ ok: false, error: "License not found", code: "LICENSE_NOT_FOUND" }, 404, origin);
+  }
+
+  if (license.product_code !== productCode) {
+    return json(
+      {
+        ok: false,
+        code: "PRODUCT_CODE_MISMATCH",
+        error: "License product does not match the requesting application",
+        server_utc: new Date().toISOString(),
+      },
+      403,
+      origin,
+    );
+  }
+
+  const activation = await env.DB.prepare(
+    `SELECT id, installation_id, activation_identifier, status,
+            review_status, provisional_expires_at, decision_reason
+     FROM license_activations
+     WHERE license_id = ? AND installation_id = ?
+     ORDER BY id DESC LIMIT 1`,
+  ).bind(license.id, deviceId).first();
+
+  if (!activation) {
+    return json(
+      {
+        ok: false,
+        code: "DEVICE_NOT_BOUND",
+        error: "Device fingerprint is not bound to this license",
+        server_utc: new Date().toISOString(),
+      },
+      403,
+      origin,
+    );
+  }
+
+  const serverUtc = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE license_activations
+     SET last_heartbeat_at = ?, last_seen_at = ?, app_version = ?
+     WHERE id = ?`,
+  ).bind(serverUtc, serverUtc, appVersion, activation.id).run();
+
+  const entitlementRows = await env.DB.prepare(
+    `SELECT entitlement_key, value_type, value_text, value_number
+     FROM license_entitlements WHERE license_id = ? ORDER BY entitlement_key`,
+  ).bind(license.id).all();
+  const entitlements = Object.fromEntries(
+    (entitlementRows.results || []).map((row) => {
+      const parsed = parseEntitlement(row);
+      return [parsed.key, parsed];
+    }),
+  );
+
+  const normalizedLicenseStatus = String(license.status || "").toUpperCase();
+  const validity = licenseValidity(normalizedLicenseStatus, license.starts_at, license.expires_at);
+  let heartbeatStatus = "ACTIVE";
+  if (activation.status === "revoked") {
+    heartbeatStatus = "REVOKED";
+  } else if (normalizedLicenseStatus === "SUSPENDED" || normalizedLicenseStatus === "CANCELLED") {
+    heartbeatStatus = "SUSPENDED";
+  } else if (normalizedLicenseStatus === "EXPIRED" || validity.is_expired) {
+    heartbeatStatus = "EXPIRED";
+  }
+
+  const licenseVersion = await computeLicenseVersion(license, entitlements);
+  let licenseArtifact = null;
+  if (
+    heartbeatStatus === "ACTIVE" &&
+    currentLicenseVersion &&
+    currentLicenseVersion !== licenseVersion
+  ) {
+    const companyBinding = entitlements["company.binding"]?.value || "default";
+    const signed = await buildSignedLicenseArtifact(
+      env,
+      license,
+      activation.installation_id,
+      activation.activation_identifier,
+      companyBinding,
+      entitlements,
+      normalizedLicenseStatus,
+      {
+        review_status: activation.review_status,
+        provisional_expires_at: activation.provisional_expires_at,
+        decision_reason: activation.decision_reason,
+      },
+    );
+    if (signed.error) {
+      return json({ ok: false, error: signed.error, server_utc: serverUtc }, signed.status, origin);
+    }
+    heartbeatStatus = "UPGRADED";
+    licenseArtifact = {
+      document_id: signed.document_id,
+      algorithm: "Ed25519",
+      key_id: signed.key_id,
+      payload: signed.payload,
+      signature: signed.signature,
+      issued_at: signed.issued_at,
+      license_version: licenseVersion,
+    };
+    await env.DB.prepare(
+      `INSERT INTO license_artifacts
+       (document_id, license_id, installation_id, activation_identifier, key_id, algorithm, payload_base64url, signature_base64url, issued_at)
+       VALUES (?, ?, ?, ?, ?, 'Ed25519', ?, ?, ?)`,
+    ).bind(
+      signed.document_id,
+      license.id,
+      activation.installation_id,
+      activation.activation_identifier,
+      signed.key_id,
+      signed.payload,
+      signed.signature,
+      signed.issued_at,
+    ).run();
+  }
+
+  return json(
+    {
+      ok: true,
+      status: heartbeatStatus,
+      server_utc: serverUtc,
+      license_version: licenseVersion,
+      ...(licenseArtifact ? { license_artifact: licenseArtifact } : {}),
+    },
+    200,
+    origin,
+  );
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   const url = new URL(request.url);
@@ -10040,6 +10229,7 @@ export async function onRequest(context) {
   try {
     if (path === "license/activate" && request.method === "POST") return await activateLicense(request, env, origin);
     if (path === "license/refresh" && request.method === "POST") return await refreshLicense(request, env, origin);
+    if (path === "license/heartbeat" && request.method === "POST") return await handleLicenseHeartbeat(request, env, origin);
     if (path === "license/reactivations" && request.method === "GET") {
       return await listCustomerLicenseReactivationOptions(request, env, origin);
     }

@@ -34,7 +34,7 @@ VALUES (101, 'customer', 101, 'customer', 'active');
 
 -- 6. License for Customer A / Organization A
 INSERT OR IGNORE INTO licenses (id, customer_id, product_id, license_key, seats, starts_at, expires_at, status)
-SELECT 101, 101, p.id, 'SMRITI-RET-ENT-2026-001', 5, '2026-01-01', '2027-01-01', 'ACTIVE'
+SELECT 101, 101, p.id, 'SMRITI-RET-ENT-2026-001', 5, '2026-01-01', date('now', '+1 year'), 'ACTIVE'
 FROM products p WHERE p.slug = 'smriti-retail-os';
 
 -- 7. License Edition link
@@ -96,4 +96,4 @@ INSERT OR IGNORE INTO orders (id, customer_id, order_number, total_amount, statu
 VALUES (101, 101, 'ORD-PHASE9-001', 125000, 'confirmed');
 
 INSERT OR IGNORE INTO amc_contracts (id, customer_id, contract_number, starts_at, expires_at, status)
-VALUES (101, 101, 'AMC-PHASE9-001', '2026-01-01', '2026-12-31', 'active');
+VALUES (101, 101, 'AMC-PHASE9-001', '2026-01-01', date('now', '+1 year'), 'active');

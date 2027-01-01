@@ -378,7 +378,7 @@ test("customer records are isolated by the explicitly selected organization", as
   ).run();
   d1.raw.prepare(
     `INSERT INTO amc_contracts (id, customer_id, organization_id, contract_number, starts_at, expires_at, status)
-     VALUES (201, 101, 102, 'ORG-B-AMC-201', '2026-01-01', '2027-01-01', 'active')`,
+     VALUES (201, 101, 102, 'ORG-B-AMC-201', '2026-01-01', date('now', '+1 year'), 'active')`,
   ).run();
   d1.raw.prepare(
     `INSERT INTO licenses (id, customer_id, organization_id, product_id, license_key, starts_at, status)

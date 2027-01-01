@@ -22,7 +22,34 @@ related_modules: ["12_RBAC_SECURITY", "13_SYSADMIN_SETTINGS", "16_DATABASE_API"]
 
 Phase 3 establishes SMRITISYS as the authority for product editions, licenses, entitlements, activations, and license history. SMRITI Retail OS remains the authority for POS, sales, purchases, inventory, accounting, GST transactions, and operational reports.
 
-The current approved implementation scope is the SMRITISYS website and PrathamOne EduOS. No SMRITI Retail OS integration or deployment is included.
+The current approved implementation scope is the SMRITISYS website, PrathamOne EduOS, and SMRITI Retail OS (`smriti-retail-os`).
+
+## SMRITI Retail OS Editions, 48-Hour Heartbeat & 30-Day Offline Grace Policy
+
+SMRITI Retail OS (`product_code = "smriti-retail-os"`) shares the same isolated Ed25519 `license-signer` Worker and Cloudflare D1 control plane while enforcing strict `product_code` isolation — a license issued for PrathamOne EduOS is rejected on SMRITI Retail OS and vice versa.
+
+Commercial editions seeded in `migrations/0039_smriti_retail_os_commercial_editions.sql`:
+
+| Edition Code | `max_terminals` | `branches` | `wan_access` | `strict_offline_override_allowed` |
+|---|---:|---:|:---:|:---:|
+| `single_computer` | 1 | 1 | `false` | `false` |
+| `store_server` | 5 | 1 | `true` | `false` |
+| `enterprise` | 25 | 10 | `true` | `true` |
+
+### 48-Hour Silent Heartbeat (`POST /api/license/heartbeat`)
+- Minimal payload: `{ license_id, device_id, product_code, app_version, current_license_version }`.
+- Server validates `product_code` matches the issued license and `device_id` matches a bound `license_activations.installation_id`.
+- Server records `last_heartbeat_at` and `app_version` in D1 and always returns authoritative `server_utc` (used by clients for clock-rollback checks).
+- Response `status`: `"ACTIVE"` | `"UPGRADED"` | `"SUSPENDED"` | `"REVOKED"` | `"EXPIRED"`.
+- On `"UPGRADED"` (when edition, expiry, or entitlements differ from `current_license_version`), the server requests a fresh Ed25519-signed `.smriti.lic` artifact from `license-signer` and returns it as `license_artifact` for silent client upgrade. Private Ed25519 keys never leave `license-signer`.
+
+### 30-Day Offline Grace Window & `strict_offline_override`
+Unless `strict_offline_override` is explicitly granted (eligible on `enterprise` edition):
+- **Days 0–14 offline:** Silent, full access (`banner_state = "NONE"`).
+- **Day 15 offline:** Gentle reminder (`REMINDER_1` — 15 days left).
+- **Days 25–29 offline:** Daily countdown reminder (`REMINDER_2` — `{days_left}` days left).
+- **Day 30+ offline:** Read-Only mode (`READ_ONLY`) — billing writes blocked while reports, backups, and read-only lookups remain available.
+- **Clock-Tamper Guard:** Local system UTC moving >15 minutes earlier than `last_verified_utc` requires online verification.
 
 ## Reused model
 
